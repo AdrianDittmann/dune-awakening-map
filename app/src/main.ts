@@ -21,7 +21,7 @@ interface Seed { z: number; x: number; y: number; img: ImageBitmap }
 
 const KEY = 'hagga-world';
 let catalogP: Promise<Catalog> | null = null;
-const catalog = () => (catalogP ??= json<Catalog>('./data/catalog.json'));
+const catalog = () => (catalogP ??= json<Catalog>('./data/catalog.json').catch((e) => { catalogP = null; throw e; }));
 let LIVE = { layout: 4, since: Date.parse('2026-11-24T00:00:00Z') };
 const LIVE_URL = 'https://raw.githubusercontent.com/AdrianDittmann/dune-awakening-map/main/live.json';
 const WEEK = 7 * 864e5;

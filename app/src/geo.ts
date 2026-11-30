@@ -289,6 +289,7 @@ export class Geo {
   private disposed = false;
   private base?: Pack;
   private near = new Map<string, Pack | null>();
+  private failed = new Map<string, number>();
   private detail?: GDetail;
   private place: number[][] = [];
   private bundles = new Map<number, Promise<Bufs>>();
@@ -357,25 +358,29 @@ export class Geo {
       if (d <= reach) want.push([`p${i}`, d]);
     });
     want.sort((a, b) => a[1] - b[1]);
+    const now = performance.now();
     for (const [key] of want) {
-      if (this.near.has(key)) continue;
+      if (this.near.has(key) || now - (this.failed.get(key) ?? -Infinity) < 15000) continue;
       this.near.set(key, null);
       const at = key[0] === 'p' ? this.place[+key.slice(1)] : null;
       const S = at ? D.sets![String(at[0])] : D.sectors[key];
       Promise.all([binary(`./data/${S.file}`), ...S.b.map((b) => this.bundle(b))]).then(([raw]) => {
-        if (this.disposed || !this.near.has(key)) return;
+        if (this.disposed || this.near.get(key) !== null) return;
         const r = records(raw as Uint8Array, 0, S.count);
         const meta: GMeta = { vbytes: 0, ibytes: 0, count: S.count, cell: 100, chunks: [], meshes: D.meshes, ...(at ? { fixed: [0, 0], sets: [[0, S.count]], place: { '00': [[0, at[1], at[2], at[3], at[4]]] } } : {}) };
         this.near.set(key, new Pack(this.gl, this.loc, { meta, all: raw as Uint8Array, ...r }, 0, this.shared));
         this.redraw();
-      }, () => this.near.delete(key));
+      }, () => {
+        if (this.near.get(key) === null) this.near.delete(key);
+        this.failed.set(key, performance.now());
+      });
     }
     if (this.near.size > NEAR_KEEP) {
       const keep = new Set(want.map((w) => w[0]));
       for (const [key, p] of this.near) {
         if (this.near.size <= NEAR_KEEP) break;
-        if (keep.has(key)) continue;
-        p?.dispose();
+        if (keep.has(key) || !p) continue;
+        p.dispose();
         this.near.delete(key);
       }
     }
@@ -386,6 +391,7 @@ export class Geo {
     if (!p) {
       const B = this.detail!.bundles[b];
       p = binary(`./data/${B.file}`).then((all) => {
+        if (this.disposed) throw new Error('disposed');
         const bufs = upload(this.gl, all, B.vbytes, B.ibytes);
         this.shared[b] = bufs;
         return bufs;

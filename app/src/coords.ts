@@ -14,16 +14,17 @@ let G = HAGGA;
 
 export function setGeo(g: Geo) { G = g; MAP_M = g.size; SECTOR_M = g.size / g.n; }
 
-export function sectorName(col: number, row: number): string {
-  return G.lettersAreRows ? `${G.letters[G.n - 1 - row]}${col + 1}` : `${G.letters[col]}${row + 1}`;
+export function sectorName(col: number, row: number, g: Geo = G): string {
+  return g.lettersAreRows ? `${g.letters[g.n - 1 - row]}${col + 1}` : `${g.letters[col]}${row + 1}`;
 }
 
-export function gridRef(x: number, y: number): string {
-  const cx = Math.min(Math.max(Math.floor(x / SECTOR_M), 0), G.n - 1);
-  const cy = Math.min(Math.max(Math.floor(y / SECTOR_M), 0), G.n - 1);
-  const sx = Math.min(99, Math.floor(((x - cx * SECTOR_M) / SECTOR_M) * 100));
-  const sy = Math.min(99, Math.floor(((y - cy * SECTOR_M) / SECTOR_M) * 100));
-  return `${sectorName(cx, cy)} ${String(sx).padStart(2, '0')} ${String(sy).padStart(2, '0')}`;
+export function gridRef(x: number, y: number, g: Geo = G): string {
+  const S = g.size / g.n;
+  const cx = Math.min(Math.max(Math.floor(x / S), 0), g.n - 1);
+  const cy = Math.min(Math.max(Math.floor(y / S), 0), g.n - 1);
+  const sx = Math.min(99, Math.floor(((x - cx * S) / S) * 100));
+  const sy = Math.min(99, Math.floor(((y - cy * S) / S) * 100));
+  return `${sectorName(cx, cy, g)} ${String(sx).padStart(2, '0')} ${String(sy).padStart(2, '0')}`;
 }
 
 export function parseGrid(q: string): [number, number] | null {

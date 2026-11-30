@@ -259,7 +259,6 @@ export class View3D {
     gl.deleteTexture(this.holeTex);
     gl.deleteTexture(this.ovTex);
     gl.deleteFramebuffer(this.ovFbo);
-    gl.deleteProgram(this.ovProg);
     gl.deleteBuffer(this.idx);
     gl.deleteVertexArray(this.emptyVao);
   }

@@ -1,4 +1,4 @@
-import { gridRef, parseGrid, sectorName, MAP_M, SECTOR_M } from './coords';
+import { gridRef, parseGrid, sectorName, MAP_M, SECTOR_M, HAGGA } from './coords';
 import type { Catalog, CNpc, Icons, Layer, MapData, Point, Resource } from './types';
 
 export type WorldName = 'hagga' | 'dd' | 'om' | 'arrakeen' | 'harko';
@@ -194,7 +194,7 @@ export class UI {
 
   private place(e: CNpc) {
     const w = { hagga: 'Hagga Basin', arrakeen: 'Arrakeen', harko: 'Harko Village', dd: 'Deep Desert' }[e.w] ?? e.w;
-    return e.at ?? (e.w === 'hagga' ? gridRef(e.x, e.y) : w);
+    return e.at ?? (e.w === 'hagga' ? gridRef(e.x, e.y, HAGGA) : w);
   }
 
   npcTitle(e: CNpc): [string, string] {
@@ -229,6 +229,7 @@ export class UI {
     if (!sec) return;
     sec.hidden = !L.points.length;
     sec.querySelector('.count')!.textContent = String(L.points.length);
+    if (this.results.innerHTML) this.search(this.input.value);
   }
 
   private actions(i: number, name: string) {
@@ -335,10 +336,11 @@ export class UI {
     const out: string[] = [];
     const btn = (data: string, icon: string, name: string, meta: string) =>
       `<button ${data}>${icon}<span class="name">${esc(name)}</span><span class="count">${esc(meta)}</span></button>`;
-    const g = parseGrid(q);
+    const gridded = !this.data.world || this.data.world === 'dd';
+    const g = gridded ? parseGrid(q) : null;
     if (g) out.push(btn(`data-go="${g[0]},${g[1]}"`, this.icon(this.data.icons.pin), gridRef(g[0], g[1]), 'Grid'));
     const em = q.match(/^e?\s*(\d{1,5})\s*(?:m)?\s*[,·\s]\s*s?\s*(\d{1,5})\s*(?:m)?$/i);
-    if (em && +em[1] <= MAP_M && +em[2] <= MAP_M) out.push(btn(`data-go="${+em[1]},${+em[2]}"`, this.icon(this.data.icons.pin), `E ${em[1]} · S ${em[2]}`, gridRef(+em[1], +em[2])));
+    if (em && +em[1] <= MAP_M && +em[2] <= MAP_M) out.push(btn(`data-go="${+em[1]},${+em[2]}"`, this.icon(this.data.icons.pin), `E ${em[1]} · S ${em[2]}`, gridded ? gridRef(+em[1], +em[2]) : 'Position'));
     const idx = this.data.index, toks = q.toUpperCase().match(/[A-I][1-9]/g);
     if (idx && toks && !q.replace(/[a-i][1-9]|[\s,;]+/gi, '')) {
       const want = [...new Set(toks)], kinds = ['ecolab', 'wreck', 'cave'];
@@ -476,7 +478,8 @@ export class UI {
 
   cursor(x: number, y: number, h: number | null) {
     if (x < 0 || y < 0 || x > MAP_M || y > MAP_M) { this.readout.textContent = ''; return; }
-    this.readout.textContent = `${gridRef(x, y)}   E ${Math.round(x)} · S ${Math.round(y)}${h === null ? '' : `   ${Math.round(h)} m`}`;
+    const w = this.data.world;
+    this.readout.textContent = `${!w || w === 'dd' ? `${gridRef(x, y)}   ` : ''}E ${Math.round(x)} · S ${Math.round(y)}${h === null ? '' : `   ${Math.round(h)} m`}`;
   }
 
   placeLabels(toScreen: (x: number, y: number) => [number, number], on: boolean) {
