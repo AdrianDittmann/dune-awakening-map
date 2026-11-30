@@ -10,6 +10,7 @@ export interface Point {
   icon?: number;
   near?: string;
   area_km2?: number;
+  tier?: number;
   c?: number;
   n?: number;
   to?: string;

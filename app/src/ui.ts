@@ -18,7 +18,7 @@ export interface UIHooks {
   goto(w: WorldName, layer: string, sub: string, region?: string): void;
 }
 
-const DEFAULT_ON = new Set(['trade', 'outpost', 'fortress', 'wreck', 'ecolab', 'crash', 'spice', 'arrive']);
+const DEFAULT_ON = new Set(['trade', 'outpost', 'fortress', 'wreck', 'ecolab', 'crash', 'spice', 'treasure', 'arrive']);
 const DEFAULT_ON_DD = new Set(['taxi', 'wreck', 'ecolab', 'spicem', 'spicel', 'arrive']);
 const DEFAULT_ON_OM = new Set(['gate', 'poi', 'landing']);
 const GROUP_ORDER = ['Overland', 'Locations', 'Dynamic events', 'Travel'];
@@ -26,19 +26,25 @@ const LAYER_ORDER = ['taxi', 'trade', 'outpost', 'camp', 'fortress', 'wreck', 'e
 const SINGULAR: Record<string, string> = {
   trade: 'Trading post', outpost: 'Enemy outpost', camp: 'Enemy camp', fortress: 'Fortress', wreck: 'Shipwreck', ecolab: 'Imperial Testing Station',
   cave: 'Cave', altar: 'Cave altar', control: 'Control point', house: 'House representative', quarter: 'Quartermaster', crash: 'Crashed-ship site',
-  spice: 'Small spice field', flour: 'Flour sand field', desert: 'Desert encounter slot', rock: 'Rock-island encounter slot', orni: 'Ornithopter spawn slot',
+  spice: 'Small spice field', flour: 'Flour sand field', treasure: 'Treasure hotspot', desert: 'Desert encounter slot', rock: 'Rock-island encounter slot', orni: 'Ornithopter spawn slot',
   buggy: 'Buggy spawn slot', npc: 'NPC spawn point', contract: 'Contract target', loot: 'Loot spawner',
   taxi: 'Taxi service', spicem: 'Medium spice field', spicel: 'Large spice field', arrive: 'Overmap arrival', exit: 'Exit to the overmap',
   gate: 'Entry gate', landing: 'Exit landing', poi: 'Overland place',
 };
 const GOAL = 10000;
 const TRACK_KEY = 'hagga-10k';
-const SWATCH: Record<string, string> = { mask_radiation: '#aac846', mask_crashzone: '#5ab4ff', mask_spicezone: '#e67828', 'dd/mask_pve': '#6ec896', mask_travel: '#9664dc', 'dd/mask_travel': '#9664dc' };
+const SWATCH: Record<string, string> = { mask_radiation: '#aac846', mask_crashzone: '#5ab4ff', mask_spicezone: '#e67828', mask_treasure: '#e8b034', 'dd/mask_pve': '#6ec896', mask_travel: '#9664dc', 'dd/mask_travel': '#9664dc', 'dd/mask_treasure': '#e8b034' };
 const ZONE_ON = new Set(['mask_travel', 'dd/mask_travel']);
 const ZONES: Record<string, Record<string, string>> = {
-  hagga: { mask_travel: 'Overland travel zone', mask_radiation: 'Radiation zone', mask_crashzone: 'Crash spawn area', mask_spicezone: 'Spice spawn area' },
-  dd: { 'dd/mask_travel': 'Overland travel zone', 'dd/mask_pve': 'Safe zone on the PvP map' },
+  hagga: { mask_travel: 'Overland travel zone', mask_radiation: 'Radiation zone', mask_crashzone: 'Crash spawn area', mask_spicezone: 'Spice spawn area', mask_treasure: 'Treasure spawn area' },
+  dd: { 'dd/mask_travel': 'Overland travel zone', 'dd/mask_pve': 'Safe zone on the PvP map', 'dd/mask_treasure': 'Treasure spawn area' },
 };
+const FIND: [string, string] = ['Find', 'Handheld Scanner, then dig it up with a Static Compactor'];
+const ZONE_NOTES: Record<string, [string, string][]> = {
+  mask_treasure: [['When', 'after a sandstorm passes; storms come every 45-60 min'], FIND, ['Loot', 'tier by area, from 1 in Hagga Basin South to 5 in Sheol'], ['Hotspots', 'weigh about twice the open sand around them']],
+  'dd/mask_treasure': [['When', 'after a sandstorm passes; storms come every 55-65 min'], FIND, ['Loot', 'tier 6 in the PvP desert, tier 5 along the Shield Wall']],
+};
+const loot = (t: number) => `tier ${t} · 4 resource rolls, ${t === 6 ? '1-3 tier 6 components, 5-15' : '3-9'} Opafire Gems, 33% an item, 5% a jackpot`;
 const pct = (c: number) => `${Math.max(1, Math.round(c * 100))}%`;
 
 const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!);
@@ -323,6 +329,7 @@ export class UI {
     if (d.hit) { const [layer, idx] = d.hit.split('|'); this.hooks.select(layer, +idx, true); }
     else if (d.res) { this.setResource(d.res, true); const r = this.data.resources.find((x) => x.id === d.res)!; if (r.spots.length) this.hooks.select(`res:${r.id}`, 0, true); }
     else if (d.layer) this.setLayer(d.layer, true);
+    else if (d.zone) this.showZone(d.zone);
     else if (d.go) { const [x, y] = d.go.split(',').map(Number); this.hooks.pin(x, y, true); }
     else if (d.layout) this.hooks.world('dd', +d.layout);
     else if (d.item) this.showItem(+d.item);
@@ -377,6 +384,10 @@ export class UI {
     }
     const hub = !!c && (this.data.world === 'arrakeen' || this.data.world === 'harko');
     for (const L of this.data.layers) if (L.points.length && L.name.toLowerCase().includes(q)) out.push(btn(`data-layer="${L.id}"`, this.icon(L.icon), L.name, `${L.points.length}`));
+    const zw = this.data.world === 'dd' ? 'dd' : !this.data.world ? 'hagga' : '';
+    for (const [id, name] of Object.entries(ZONES[zw] ?? {})) {
+      if (`${name} ${ZONE_NOTES[id] ? 'buried treasure' : ''}`.toLowerCase().includes(q)) out.push(btn(`data-zone="${id}"`, `<span class="swatch" style="--c:${SWATCH[id]}"></span>`, name, 'Zone'));
+    }
     for (const L of this.data.layers) {
       if (hub || (L.group !== 'Locations' && L.group !== 'Overland')) continue;
       L.points.forEach((p, i) => {
@@ -424,6 +435,10 @@ export class UI {
       if (p.n) lines.push(`<dt>Nodes</dt><dd>about ${Math.max(1, Math.round(p.n))} here at a time</dd>`);
       if (res.spots.length > 1) lines.push(`<dt>Others</dt><dd>${res.spots.map((s, i) => s === p ? '' : `<button class="link" data-hit="${L.id}|${i}">${esc(s.near ?? gridRef(s.x, s.y))}</button>`).filter(Boolean).join('')}</dd>`);
     }
+    if (L.id === 'treasure') {
+      if (p.area_km2) lines.push(`<dt>Size</dt><dd>${p.area_km2} km²</dd>`);
+      if (p.tier) lines.push(`<dt>Loot</dt><dd>${esc(loot(p.tier))}</dd>`);
+    }
     const r = L.rule;
     if (r) {
       const one = r.max === 1, parts: string[] = [];
@@ -439,6 +454,15 @@ export class UI {
     const lead = p.desc || p.img ? `<div class="lead">${p.img ? `<img src="${esc(p.img)}" alt="">` : ''}${p.desc ? `<p>${esc(p.desc)}</p>` : ''}</div>` : '';
     const i = L.id === 'mine' ? L.points.indexOf(p) : -2;
     this.open(this.icon(p.icon ?? L.icon, 22), title, meta, lines, lead, i >= 0 ? this.actions(i, p.name ?? '') : '');
+  }
+
+  private showZone(id: string) {
+    const box = this.root.querySelector<HTMLInputElement>(`input[data-overlay="${id}"]`);
+    if (box && !box.checked) { box.checked = true; box.dispatchEvent(new Event('change')); }
+    const notes = ZONE_NOTES[id];
+    if (!notes) return;
+    const name = ZONES[this.data.world === 'dd' ? 'dd' : 'hagga'][id];
+    this.open(`<span class="swatch" style="--c:${SWATCH[id]}"></span>`, name, this.data.world === 'dd' ? 'Deep Desert' : 'Hagga Basin', notes.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`));
   }
 
   showPin(x: number, y: number, h: number, g = h) {
