@@ -3,20 +3,25 @@ import { Map2D } from './map2d';
 import { View3D } from './view3d';
 import { Terrain, MAP_M, setGeo, HAGGA, DEEP, OVERLAND } from './coords';
 import { Markers } from './markers';
-import { UI, initialLayers, resLabel } from './ui';
+import { UI, initialLayers, resLabel, type UIHooks } from './ui';
 import { fileTiles, bundleTiles, resetGL, type TileSource } from './gl';
 import { json, shared, fromB64, prefetch, LOCAL } from './data';
 import type { Layer, MapData, Point } from './types';
+import { loadMarks, saveMarks, markLayer, markPoints, worldKey } from './marks';
+import type { Catalog } from './types';
 
 interface NodeFile { scale: number; res: Record<string, { b64_fixed: string; b64_shared: string; b64_chance?: string }> }
-type World = 'hagga' | 'dd' | 'om';
+type World = 'hagga' | 'dd' | 'om' | 'arrakeen' | 'harko';
+const HUBS = new Set<string>(['arrakeen', 'harko']);
 interface WorldId { w: World; layout: number; t?: number }
 type After = (m: Mounted) => void;
-interface Mounted { destroy: () => void; selectBy: (layer: string, pred: (p: Point) => boolean) => void }
+interface Mounted { destroy: () => void; selectBy: (layer: string, pred: (p: Point) => boolean) => void; npc: (i: number) => void }
 interface Loaded { id: WorldId; data: MapData; terrain: Terrain; all: Layer[]; src: TileSource }
 interface Seed { z: number; x: number; y: number; img: ImageBitmap }
 
 const KEY = 'hagga-world';
+let catalogP: Promise<Catalog> | null = null;
+const catalog = () => (catalogP ??= json<Catalog>('./data/catalog.json'));
 let LIVE = { layout: 4, since: Date.parse('2026-11-24T00:00:00Z') };
 const LIVE_URL = 'https://raw.githubusercontent.com/AdrianDittmann/dune-awakening-map/main/live.json';
 const WEEK = 7 * 864e5;
@@ -27,7 +32,7 @@ const PRELOAD_MS = 700;
 function saved(): WorldId {
   try {
     const v = JSON.parse(localStorage.getItem(KEY) ?? 'null') as WorldId | null;
-    if (v && (v.w === 'hagga' || v.w === 'dd' || v.w === 'om')) return { w: v.w, layout: Number.isInteger(v.layout) && (v.t ?? 0) >= LIVE.since ? v.layout : LIVE.layout, t: v.t };
+    if (v && (v.w === 'hagga' || v.w === 'dd' || v.w === 'om' || HUBS.has(v.w))) return { w: v.w, layout: Number.isInteger(v.layout) && (v.t ?? 0) >= LIVE.since ? v.layout : LIVE.layout, t: v.t };
   } catch { /* storage blocked */ }
   return { w: 'hagga', layout: LIVE.layout };
 }
@@ -82,7 +87,7 @@ async function loadDeep(id: WorldId): Promise<Loaded> {
   data.index = index;
   data.live = Date.now() < LIVE.since + WEEK ? LIVE.layout : undefined;
   const t = data.terrain;
-  const terrain = await Terrain.compose(`./${t.file}`, t.grid!, t.off!, t.tiles!, t.land ? './data/dd/land.json' : undefined, t.land, t.origin, t.shape[0]);
+  const terrain = await Terrain.compose(`./${t.file}`, t.grid!, t.off!, t.tiles!, t.land ? './data/dd/land.json' : undefined, t.land, t.origin, t.shape[0], t.fix);
   const nd = data.nodes!, groups: Record<string, Uint16Array> = { Minerals: u16(nd.Minerals), Scrap: u16(nd.Scrap) };
   const nodes = new Map<string, [Point[], Point[]]>();
   for (const r of data.resources) {
@@ -105,6 +110,13 @@ async function loadDeep(id: WorldId): Promise<Loaded> {
   return { id, data, terrain, all: [...data.layers, ...resourceLayers(data, nodes)], src: bundleTiles(data.tiles.bundle!) };
 }
 
+async function loadHub(id: WorldId): Promise<Loaded> {
+  const data = await json<MapData>(`./data/hub/${id.w}/map.json`);
+  const t = data.terrain;
+  const terrain = t.file ? await Terrain.load(`./${t.file}`, t.shape[0], t.step_m) : new Terrain(new Float32Array(4), 2, data.size_m);
+  return { id, data, terrain, all: [...data.layers], src: bundleTiles(data.tiles.bundle!) };
+}
+
 async function loadOverland(id: WorldId): Promise<Loaded> {
   const data = await json<MapData>('./data/om/map.json');
   return { id, data, terrain: new Terrain(new Float32Array(4), 2, data.size_m), all: [...data.layers], src: bundleTiles(data.tiles.bundle!) };
@@ -118,7 +130,7 @@ function world(id: WorldId): Promise<Loaded> {
   let p = worlds.get(k);
   if (p) worlds.delete(k);
   else {
-    p = id.w === 'dd' ? loadDeep(id) : id.w === 'om' ? loadOverland(id) : loadHagga(id);
+    p = id.w === 'dd' ? loadDeep(id) : id.w === 'om' ? loadOverland(id) : HUBS.has(id.w) ? loadHub(id) : loadHagga(id);
     p.catch(() => worlds.delete(k));
   }
   worlds.set(k, p);
@@ -129,6 +141,7 @@ function world(id: WorldId): Promise<Loaded> {
 function firstView(id: WorldId): string[] {
   if (id.w === 'dd') return [`./data/dd/layout_${n2(id.layout)}.json`, './data/dd/index.json', './data/dd/terrain.json', './data/dd/land.json', ...bundleTiles(`data/dd/tiles_${n2(id.layout)}`).files(3)];
   if (id.w === 'om') return ['./data/om/map.json', ...bundleTiles('data/om/tiles_00').files(3)];
+  if (HUBS.has(id.w)) return [`./data/hub/${id.w}/map.json`, `./data/hub/${id.w}/surface_2m.json`, ...bundleTiles(`data/hub/${id.w}/tiles_00`).files(3)];
   return ['./data/map.json', './data/terrain_8m.json', './data/nodes.json', ...fileTiles('webp').files(3)];
 }
 
@@ -147,8 +160,13 @@ async function preload(L: Loaded): Promise<Seed[]> {
 }
 
 function mount(gl: WebGL2RenderingContext, canvas: HTMLCanvasElement, L: Loaded, seeds: Seed[], switchTo: (id: WorldId, after?: After) => void): Mounted {
-  const { data, terrain, all, src } = L;
-  setGeo(data.world === 'dd' ? DEEP : data.world === 'om' ? { ...OVERLAND, size: data.size_m } : HAGGA);
+  const { data, terrain, src } = L;
+  const markIcon = data.icons.mark ?? data.icons.pin;
+  const wk = worldKey(data), mine = markLayer(markIcon), all = [...L.all, mine];
+  const marks = loadMarks(wk);
+  mine.points = markPoints(marks, (x, y) => terrain.at(x, y));
+  const flat = data.world === 'om' || HUBS.has(data.world ?? '');
+  setGeo(data.world === 'dd' ? DEEP : flat ? { ...OVERLAND, size: data.size_m } : HAGGA);
   const ac = new AbortController(), sig = { signal: ac.signal };
   const ui0 = document.getElementById('ui')!;
   let dirty = true, alive = true;
@@ -156,12 +174,16 @@ function mount(gl: WebGL2RenderingContext, canvas: HTMLCanvasElement, L: Loaded,
   const markers = new Markers(gl, data.icons, all, redraw);
   const map = new Map2D(gl, data, all, markers, src, redraw);
   const v3 = new View3D(gl, data, terrain, all, markers, src, redraw);
+  v3.overlays = map.overlays;
+  v3.overlayTex = (name) => map.overlay(name);
   for (const s of seeds) { map.seed(s.z, s.x, s.y, s.img); s.img.close(); }
   if (import.meta.env.DEV) (window as unknown as Record<string, unknown>).__map = { map, v3, gl, data };
   let mode: '2d' | '3d' = '2d';
   let drapeLoaded = false;
   const visible = initialLayers(data.world);
-  if (data.world === 'om') map.grid = false;
+  visible.add('mine');
+  let here: { x: number; y: number; z?: number } | null = null;
+  if (flat) map.grid = false;
   map.layers = visible;
   v3.layers = visible;
 
@@ -174,31 +196,67 @@ function mount(gl: WebGL2RenderingContext, canvas: HTMLCanvasElement, L: Loaded,
     v3.selected = { layer, index };
     if (fly) {
       map.flyTo(p.x, p.y, Math.max(map.ppm, 0.45));
-      v3.focus(p.x, p.y);
+      v3.focus(p.x, p.y, p.z);
     }
     if (!visible.has(layer)) ui.setLayer(layer, true);
     ui.show(Lr, p);
     redraw();
   };
-  const pin = (x: number, y: number, fly: boolean) => {
+  const pin = (x: number, y: number, fly: boolean, z?: number) => {
+    const g = terrain.at(x, y);
+    here = { x, y, z };
     map.selected = null;
     v3.selected = null;
     map.pin = { x, y };
-    v3.pin = { x, y };
+    v3.pin = { x, y, z: z ?? g };
     if (fly) {
       map.flyTo(x, y, Math.max(map.ppm, 0.45));
-      v3.focus(x, y);
+      v3.focus(x, y, z);
     }
-    ui.showPin(x, y, terrain.at(x, y));
+    ui.showPin(x, y, z ?? g, g);
+    redraw();
+  };
+  const refreshMarks = () => {
+    saveMarks(wk, marks);
+    mine.points = markPoints(marks, (x, y) => terrain.at(x, y));
+    markers.set(mine);
+    ui.setMine(mine);
     redraw();
   };
   const clear = () => { map.selected = null; map.pin = null; v3.selected = null; v3.pin = null; ui.hide(); redraw(); };
 
-  const ui = new UI(ui0, data, {
+  const hooks: UIHooks = {
     toggleLayer: (id, on) => { on ? visible.add(id) : visible.delete(id); redraw(); },
     toggleOverlay: (name, on, alpha) => { on ? map.overlays.set(name, alpha) : map.overlays.delete(name); redraw(); },
     toggleGrid: (on) => { map.grid = on; redraw(); },
     select, pin, clear,
+    saveMark: (name, i) => {
+      if (i >= 0 && marks[i]) marks[i].name = name;
+      else if (here) { marks.push({ name, x: Math.round(here.x * 10) / 10, y: Math.round(here.y * 10) / 10, ...(here.z === undefined ? {} : { z: here.z }) }); i = marks.length - 1; }
+      else return;
+      refreshMarks();
+      select('mine', i, false);
+    },
+    deleteMark: (i) => { if (!marks[i]) return; marks.splice(i, 1); refreshMarks(); clear(); },
+    npc: (i) => {
+      catalog().then((c) => {
+        const e = c.npcs[i];
+        if (!e) return;
+        const here = (data.world ?? 'hagga') === e.w;
+        if (!here && (HUBS.has(e.w) || e.w === 'hagga')) { switchTo({ w: e.w as World, layout: L.id.layout }, (m) => m.npc(i)); return; }
+        if (here && HUBS.has(e.w)) {
+          const Lr = all.find((l) => l.points.some((p) => Math.abs(p.x - e.x) < 0.5 && Math.abs(p.y - e.y) < 0.5));
+          if (Lr) { select(Lr.id, Lr.points.findIndex((p) => Math.abs(p.x - e.x) < 0.5 && Math.abs(p.y - e.y) < 0.5), true); return; }
+        }
+        if (here) {
+          map.selected = null; v3.selected = null;
+          map.pin = { x: e.x, y: e.y }; v3.pin = { x: e.x, y: e.y, z: e.z };
+          map.flyTo(e.x, e.y, Math.max(map.ppm, 0.45)); v3.focus(e.x, e.y, e.z);
+          redraw();
+        }
+        ui.showNpc(i, here);
+      });
+    },
     mode: (m) => {
       mode = m;
       if (m === '3d') {
@@ -207,10 +265,12 @@ function mount(gl: WebGL2RenderingContext, canvas: HTMLCanvasElement, L: Loaded,
       }
       redraw();
     },
-    relief: (x) => { v3.ex = x; redraw(); },
     world: (w, layout) => switchTo(layout === undefined ? { w, layout: L.id.layout, t: L.id.t } : { w, layout, t: Date.now() }),
     goto: (w, layer, sub, region) => switchTo({ w, layout: L.id.layout }, (m) => m.selectBy(layer, (p) => p.sub === sub && (!region || p.to === region || p.from === region))),
-  });
+  };
+  const ui = new UI(ui0, data, hooks);
+  ui.setMine(mine);
+  catalog().then((c) => { if (alive) ui.setCatalog(c); }, () => {});
 
   const resize = () => {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -307,6 +367,7 @@ function mount(gl: WebGL2RenderingContext, canvas: HTMLCanvasElement, L: Loaded,
   };
   frame();
   return {
+    npc: (i) => hooks.npc(i),
     selectBy: (layer, pred) => {
       const Lr = all.find((l) => l.id === layer);
       const i = Lr ? Lr.points.findIndex(pred) : -1;

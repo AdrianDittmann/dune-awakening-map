@@ -76,11 +76,11 @@ export class Terrain {
     const bytes = await binary(url);
     const raw = new Uint16Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 2);
     const h = new Float32Array(raw.length);
-    for (let i = 0; i < raw.length; i++) h[i] = raw[i] / 128 - 256;
+    for (let i = 0; i < raw.length; i++) h[i] = raw[i] / 32 - 1024;
     return new Terrain(h, n, step);
   }
 
-  static async compose(url: string, grid: number[], off: number[], tiles: number, landUrl?: string, places?: number[][], origin = 0, size = 0): Promise<Terrain> {
+  static async compose(url: string, grid: number[], off: number[], tiles: number, landUrl?: string, places?: number[][], origin = 0, size = 0, fix?: { idx: string; val: string }): Promise<Terrain> {
     const [t, L] = await Promise.all([library(url), landUrl && places ? land(landUrl) : Promise.resolve(null)]), raw = t.raw;
     const m = t.n - 1, n = tiles * m + 1, h = new Float32Array(n * n), per = t.n * t.n;
     const at = (p: number, r: number, c: number) => (raw[p * per + r * t.n + c] - 32768) / 128;
@@ -94,6 +94,11 @@ export class Terrain {
     if (L && places) {
       if (L.fixed) Terrain.patch(g, k, t.step, L, L.fixed, 0, 0, 0, 0);
       for (const [s, x, y, z, yaw] of places) { const P = L.sets[s]; if (P) Terrain.patch(g, k, t.step, L, P, x, y, z, yaw); }
+    }
+    if (fix) {
+      const idx = fromB64(fix.idx), val = fromB64(fix.val);
+      const I = new Uint32Array(idx.buffer, idx.byteOffset, idx.byteLength / 4), V = new Uint16Array(val.buffer, val.byteOffset, val.byteLength / 2);
+      for (let i = 0; i < I.length; i++) g[I[i]] = V[i] / 32 - 1024;
     }
     return new Terrain(g, k, t.step);
   }
@@ -126,8 +131,9 @@ export class Terrain {
       if (fx < 0 || fy < 0 || fx > P.nx - 1 || fy > P.ny - 1) continue;
       const ix = Math.min(Math.floor(fx), P.nx - 2), iy = Math.min(Math.floor(fy), P.ny - 2), tx = fx - ix, ty = fy - iy;
       const i = P.o + iy * P.nx + ix, q00 = u[i], q10 = u[i + 1], q01 = u[i + P.nx], q11 = u[i + P.nx + 1];
-      if (!q00 || !q10 || !q01 || !q11) continue;
-      const v = P.b + ((q00 * (1 - tx) + q10 * tx) * (1 - ty) + (q01 * (1 - tx) + q11 * tx) * ty) / 32 + Z, j = r * n + col;
+      if (!(tx < 0.5 ? (ty < 0.5 ? q00 : q01) : ty < 0.5 ? q10 : q11)) continue;
+      const w00 = q00 ? (1 - tx) * (1 - ty) : 0, w10 = q10 ? tx * (1 - ty) : 0, w01 = q01 ? (1 - tx) * ty : 0, w11 = q11 ? tx * ty : 0;
+      const v = P.b + (w00 * q00 + w10 * q10 + w01 * q01 + w11 * q11) / (w00 + w10 + w01 + w11) / 32 + Z, j = r * n + col;
       if (v > h[j]) h[j] = v;
     }
   }

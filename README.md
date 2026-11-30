@@ -1,10 +1,12 @@
 # Dune: Awakening Map
 
-Interactive map of Dune: Awakening built from the game files, covering the Hagga Basin, all twelve Deep Desert layouts and the Overland.
+Interactive map of Dune: Awakening built from the game files, covering the Hagga Basin, all twelve Deep Desert layouts, the Overland, Arrakeen and Harko Village.
 
-Places carry the game's own icons and names. Resource spots show what can spawn there and how likely it is, Titanium and Stravidium included. Crashed ships and spice fields show their spawn sites and rules. The Hagga Basin and the Deep Desert have a 3D view with the game's rocks, buildings and wrecks. Search finds places, resources, grid references and coordinates, and a tracker counts the 10,000 of each resource for the harvesting achievement.
+Places carry the game's own icons and names. Resource spots show what can spawn there and how likely it is, Titanium and Stravidium included. Crashed ships and spice fields show their spawn sites and rules. The Hagga Basin, the Deep Desert, Arrakeen and Harko Village have a 3D view at true scale with the game's rocks, buildings and wrecks. Search finds places, resources, grid references, items and the vendors who sell them. Positions can be entered as east, south and height, spots saved as named markers, and a tracker counts the 10,000 of each resource for the harvesting achievement.
 
-![Hagga Basin, Deep Desert and Overland](docs/maps.webp)
+![The Hagga Basin in 3D, showing each layer in turn](docs/tour.avif)
+
+![Hagga Basin, Deep Desert and Arrakeen in 3D, and the Overland](docs/maps.webp)
 
 - Windows: download [Dune-Awakening-Map-windows.zip](https://github.com/AdrianDittmann/dune-awakening-map/releases/latest/download/Dune-Awakening-Map-windows.zip), extract it and run `Dune Awakening Map.exe`. The map opens in the default browser, and the program stops 10 minutes after the tab is closed. It is not code-signed: if SmartScreen stops it, choose More info, then Run anyway.
 - On a phone: run `Open on phone.cmd` from the same folder on the Windows computer and allow the map on private networks when Windows asks. A message shows the address to open on a phone connected to the same Wi-Fi.

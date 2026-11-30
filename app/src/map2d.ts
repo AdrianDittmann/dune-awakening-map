@@ -216,7 +216,7 @@ export class Map2D {
     }
   }
 
-  private overlay(name: string): WebGLTexture | undefined {
+  overlay(name: string): WebGLTexture | undefined {
     const t = this.overTex.get(name);
     if (t === 'loading') return undefined;
     if (t) return t;

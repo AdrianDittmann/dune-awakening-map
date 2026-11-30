@@ -37,7 +37,6 @@ void main() {
 const VS3 = `#version 300 es
 layout(location = 0) in vec4 a_pos;
 uniform mat4 u_vp;
-uniform float u_ex;
 uniform float u_size;
 uniform float u_cols;
 uniform float u_lift;
@@ -45,7 +44,7 @@ out vec2 v_cell;
 out float v_alpha;
 ${CELL}
 void main() {
-  vec4 c = u_vp * vec4(a_pos.x, a_pos.z * u_ex, a_pos.y, 1.0);
+  vec4 c = u_vp * vec4(a_pos.x, a_pos.z, a_pos.y, 1.0);
   c.y += u_lift * c.w;
   gl_Position = c;
   float s = cell(a_pos.w);
@@ -59,6 +58,7 @@ export class Markers {
   readonly p3: WebGLProgram;
   private atlas?: WebGLTexture;
   private bufs = new Map<string, Buf>();
+  private dyn = new Map<string, WebGLBuffer>();
   private owned: [WebGLVertexArrayObject, WebGLBuffer][] = [];
   private disposed = false;
   private one: Buf;
@@ -97,7 +97,7 @@ export class Markers {
     const gl = this.gl;
     this.prog = p;
     gl.useProgram(p);
-    for (const n of ['u_view', 'u_vp', 'u_ex', 'u_size', 'u_cols', 'u_lift', 'u_grid', 'u_atlas']) this.u[n] = gl.getUniformLocation(p, n);
+    for (const n of ['u_view', 'u_vp', 'u_size', 'u_cols', 'u_lift', 'u_grid', 'u_atlas']) this.u[n] = gl.getUniformLocation(p, n);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.atlas);
     gl.uniform1i(this.u.u_atlas, 0);
@@ -112,10 +112,9 @@ export class Markers {
     return true;
   }
 
-  begin3d(vp: Float32Array, ex: number): boolean {
+  begin3d(vp: Float32Array): boolean {
     if (!this.use(this.p3)) return false;
     this.gl.uniformMatrix4fv(this.u.u_vp, false, vp);
-    this.gl.uniform1f(this.u.u_ex, ex);
     return true;
   }
 
@@ -139,6 +138,20 @@ export class Markers {
     gl.bindBuffer(gl.ARRAY_BUFFER, this.oneBuf);
     gl.bufferSubData(gl.ARRAY_BUFFER, 0, new Float32Array([x, y, z, icon]));
     gl.drawArrays(gl.POINTS, 0, 1);
+  }
+
+  set(L: Layer) {
+    const gl = this.gl, arr = new Float32Array(L.points.length * 4);
+    L.points.forEach((p, i) => arr.set([p.x, p.y, p.z, p.icon ?? L.icon], i * 4));
+    const b = this.dyn.get(L.id), cur = this.bufs.get(L.id);
+    if (b && cur) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, b);
+      gl.bufferData(gl.ARRAY_BUFFER, arr, gl.DYNAMIC_DRAW);
+      cur.count = L.points.length;
+    } else {
+      const [buf, wb] = this.vao(arr, gl.DYNAMIC_DRAW);
+      this.bufs.set(L.id, buf); this.dyn.set(L.id, wb);
+    }
   }
 
   end() { this.gl.bindVertexArray(null); }

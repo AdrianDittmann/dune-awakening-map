@@ -57,6 +57,10 @@ export interface Resource {
   k?: number;
 }
 
+export interface CNpc { n: string; r: string; w: string; x: number; y: number; z: number; h?: string; v?: string; q?: number; at?: string; i: number }
+export interface CItem { id: string; n: string; c: string; s?: number[] }
+export interface Catalog { icon: number; npcs: CNpc[]; items: CItem[] }
+
 export interface Icons {
   file: string;
   cell: number;
@@ -64,6 +68,7 @@ export interface Icons {
   rows: number;
   pin: number;
   player: number;
+  mark?: number;
 }
 
 export interface DDNodes {
@@ -75,13 +80,15 @@ export interface DDNodes {
 }
 
 export interface MapData {
-  world?: 'dd' | 'om';
+  world?: 'dd' | 'om' | 'arrakeen' | 'harko';
+  name?: string;
+  geo?: string;
   layout?: number;
   layouts?: number[];
   live?: number;
   size_m: number;
-  tiles: { levels: number; tile: number; ext: string; bundle?: string };
-  terrain: { file: string; shape: [number, number]; step_m: number; tiles?: number; grid?: number[]; off?: number[]; land?: number[][]; origin?: number };
+  tiles: { levels: number; tile: number; ext: string; bundle?: string; drape?: string[] };
+  terrain: { file: string; shape: [number, number]; step_m: number; tiles?: number; grid?: number[]; off?: number[]; land?: number[][]; origin?: number; holes?: string; none?: boolean; fix?: { idx: string; val: string } };
   nodes?: DDNodes;
   index?: Record<string, Record<string, string[]>>;
   labels?: { text: string; x: number; y: number; big?: boolean }[];

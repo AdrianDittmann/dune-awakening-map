@@ -3,8 +3,13 @@ import { binary, json } from './data';
 import { MAP_M } from './coords';
 
 interface GLod { v: number; n: number; i: number; c: number; min: number[]; scale: number[] }
-interface GMesh { name: string; mat: number; lods: GLod[]; ctr: number[]; r: number }
-interface GMeta { vbytes: number; ibytes: number; count: number; cell: number; chunks: string[]; meshes: GMesh[]; fixed?: number[]; sets?: number[][]; place?: Record<string, number[][]> }
+interface GMesh { name: string; mat: number; lods: GLod[]; ctr: number[]; r: number; b?: number }
+interface GBundle { file: string; vbytes: number; ibytes: number }
+interface GPart { file: string; count: number; b: number[] }
+interface GSet extends GPart { ctr: number[]; r: number }
+interface GDetail { cell: number; meshes: GMesh[]; bundles: GBundle[]; sectors: Record<string, GPart>; sets?: Record<string, GSet> }
+interface Bufs { vbo: WebGLBuffer; ibo: WebGLBuffer }
+interface GMeta { vbytes: number; ibytes: number; count: number; cell: number; chunks: string[]; meshes: GMesh[]; fixed?: number[]; sets?: number[][]; place?: Record<string, number[][]>; detail?: GDetail }
 
 export const LIGHT = `
 const vec3 SUN = vec3(0.5726, 0.3879, 0.5726);
@@ -24,14 +29,13 @@ in vec4 a_r2;
 uniform vec3 u_min;
 uniform vec3 u_scale;
 uniform mat4 u_vp;
-uniform float u_ex;
 out vec3 v_map;
 out vec3 v_w;
 void main() {
   vec4 l = vec4(u_min + (a_pos * 0.5 + 0.5) * u_scale, 1.0);
   vec3 m = vec3(dot(a_r0, l), dot(a_r1, l), dot(a_r2, l));
   v_map = m;
-  v_w = vec3(m.x, m.z * u_ex, m.y);
+  v_w = vec3(m.x, m.z, m.y);
   gl_Position = u_vp * vec4(v_w, 1.0);
 }`;
 
@@ -42,11 +46,13 @@ uniform sampler2D u_rad;
 uniform int u_mat;
 uniform vec3 u_eye;
 uniform float u_span;
+uniform vec4 u_clip;
 in vec3 v_map;
 in vec3 v_w;
 out vec4 o;
 ${LIGHT}
 void main() {
+  if (u_clip.z > u_clip.x && (v_map.x < u_clip.x || v_map.y < u_clip.y || v_map.x > u_clip.z || v_map.y > u_clip.w)) discard;
   vec3 n = normalize(cross(dFdx(v_w), dFdy(v_w)));
   vec2 uv = v_map.xy / 10160.0 + 0.0503937;
   vec3 base;
@@ -59,12 +65,17 @@ void main() {
     base = vec3(0.60, 0.62, 0.63);
   } else if (u_mat == 2) {
     base = vec3(0.66, 0.60, 0.52);
+  } else if (u_mat == 4) {
+    base = vec3(0.70, 0.58, 0.42);
   } else {
     base = vec3(0.58, 0.56, 0.53);
   }
   base += 0.3 * texture(u_rad, uv).r * (vec3(0.80, 0.84, 0.56) - base);
   o = vec4(shade(base, n, v_w, u_eye, u_span), 1.0);
 }`;
+
+const NEAR_MAX_M = 2600;
+const NEAR_KEEP = 12;
 
 interface Lib { meta: GMeta; all: Uint8Array; T: Float32Array; R: Float32Array; MI: Uint16Array }
 const libs = new Map<string, Promise<Lib>>();
@@ -80,70 +91,58 @@ function half(): Float32Array {
   return halfs;
 }
 
+function records(all: Uint8Array, at: number, nr: number) {
+  const dv = new DataView(all.buffer, all.byteOffset + at, nr * 32), hf = half();
+  const T = new Float32Array(nr * 3), R = new Float32Array(nr * 9), MI = new Uint16Array(nr);
+  for (let k = 0; k < nr; k++) {
+    const o = k * 32;
+    T[k * 3] = dv.getFloat32(o, true); T[k * 3 + 1] = dv.getFloat32(o + 4, true); T[k * 3 + 2] = dv.getFloat32(o + 8, true);
+    for (let j = 0; j < 9; j++) R[k * 9 + j] = hf[dv.getUint16(o + 12 + j * 2, true)];
+    MI[k] = dv.getUint16(o + 30, true);
+  }
+  return { T, R, MI };
+}
+
+async function readLib(url: string): Promise<Lib> {
+  const meta = await json<GMeta>(url);
+  const parts = await Promise.all(meta.chunks.map((c) => binary(`./data/${c}`)));
+  const all = new Uint8Array(parts.reduce((a, q) => a + q.length, 0));
+  let at = 0;
+  for (const q of parts) { all.set(q, at); at += q.length; }
+  return { meta, all, ...records(all, meta.vbytes + meta.ibytes, meta.count) };
+}
+
 function library(url: string): Promise<Lib> {
   let p = libs.get(url);
   if (!p) {
-    p = (async () => {
-      const meta = await json<GMeta>(url);
-      const parts = await Promise.all(meta.chunks.map((c) => binary(`./data/${c}`)));
-      const all = new Uint8Array(parts.reduce((a, q) => a + q.length, 0));
-      let at = 0;
-      for (const q of parts) { all.set(q, at); at += q.length; }
-      const nr = meta.count, dv = new DataView(all.buffer, meta.vbytes + meta.ibytes, nr * 32), hf = half();
-      const T = new Float32Array(nr * 3), R = new Float32Array(nr * 9), MI = new Uint16Array(nr);
-      for (let k = 0; k < nr; k++) {
-        const o = k * 32;
-        T[k * 3] = dv.getFloat32(o, true); T[k * 3 + 1] = dv.getFloat32(o + 4, true); T[k * 3 + 2] = dv.getFloat32(o + 8, true);
-        for (let j = 0; j < 9; j++) R[k * 9 + j] = hf[dv.getUint16(o + 12 + j * 2, true)];
-        MI[k] = dv.getUint16(o + 30, true);
-      }
-      return { meta, all, T, R, MI };
-    })();
+    p = readLib(url);
     libs.set(url, p);
     p.catch(() => libs.delete(url));
   }
   return p;
 }
 
-export class Geo {
-  ready = false;
-  drawn = 0;
-  private disposed = false;
-  private meta!: GMeta;
-  private rows!: Float32Array;
-  private sph!: Float32Array;
+type Loc = Record<string, number>;
+type Uni = Record<string, WebGLUniformLocation | null>;
+
+class Pack {
+  readonly meta: GMeta;
+  private rows: Float32Array;
+  private sph: Float32Array;
   private cells: number[][] = [];
-  private mesh!: Uint16Array;
-  private stage!: Float32Array;
-  private pick!: Int32Array;
-  private vbo!: WebGLBuffer;
-  private ibo!: WebGLBuffer;
-  private ibuf!: WebGLBuffer;
-  private vao!: WebGLVertexArrayObject;
-  private prog: WebGLProgram;
-  private red?: WebGLTexture;
-  private rad?: WebGLTexture;
-  private loc: Record<string, number> = {};
-  private u: Record<string, WebGLUniformLocation | null> = {};
+  private mesh: Uint16Array;
+  private stage: Float32Array;
+  private pick: Int32Array;
+  private bufs: Bufs[];
+  private owned: boolean;
+  private ibuf: WebGLBuffer;
+  private vao: WebGLVertexArrayObject;
 
-  constructor(private gl: WebGL2RenderingContext) {
-    this.prog = program(gl, VS, FS);
-    for (const a of ['a_pos', 'a_r0', 'a_r1', 'a_r2']) this.loc[a] = gl.getAttribLocation(this.prog, a);
-    for (const n of ['u_min', 'u_scale', 'u_vp', 'u_ex', 'u_mat', 'u_red', 'u_rad', 'u_eye', 'u_span']) this.u[n] = gl.getUniformLocation(this.prog, n);
-  }
-
-  async load(url: string, onReady: () => void, opts: { layout?: number; masks?: boolean } = {}) {
-    const gl = this.gl, masks = opts.masks !== false;
-    const [lib, red, rad] = await Promise.all([
-      library(url),
-      masks ? loadImage('./data/redness_mask.png') : null,
-      masks ? loadImage('./data/radiation_mask.png') : null,
-    ]);
-    if (this.disposed) return;
+  constructor(private gl: WebGL2RenderingContext, loc: Loc, lib: Lib, layout?: number, shared?: Bufs[]) {
     const { meta, all, T, R, MI } = lib;
     this.meta = meta;
     const runs: number[][] = meta.sets && meta.place && meta.fixed
-      ? [[meta.fixed[0], meta.fixed[1], 0, 0, 0, 0], ...(meta.place[String(opts.layout ?? 0).padStart(2, '0')] ?? []).map(([s, x, y, z, yaw]) => [meta.sets![s][0], meta.sets![s][1], x, y, z, yaw])]
+      ? [[meta.fixed[0], meta.fixed[1], 0, 0, 0, 0], ...(meta.place[String(layout ?? 0).padStart(2, '0')] ?? []).map(([s, x, y, z, yaw]) => [meta.sets![s][0], meta.sets![s][1], x, y, z, yaw])]
       : [[0, meta.count, 0, 0, 0, 0]];
     const n = runs.reduce((a, r) => a + r[1], 0), cs = meta.cell, nc = Math.max(1, Math.ceil(MAP_M / cs));
     const rows = new Float32Array(n * 12), sph = new Float32Array(n * 4), mesh = new Uint16Array(n), cell = new Int32Array(n);
@@ -181,7 +180,6 @@ export class Geo {
       for (let q = 0; q < 4; q++) this.sph[d * 4 + q] = sph[j * 4 + q];
       this.mesh[d] = mesh[j];
     }
-    this.cells = [];
     for (let j = 0; j < nc * nc; j++) {
       const a = cnt[j], b = cnt[j + 1];
       if (a === b) continue;
@@ -196,18 +194,132 @@ export class Geo {
     this.pick = new Int32Array(n);
     this.vao = gl.createVertexArray()!;
     gl.bindVertexArray(this.vao);
-    this.vbo = gl.createBuffer()!;
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
-    gl.bufferData(gl.ARRAY_BUFFER, new Uint8Array(all.buffer, 0, meta.vbytes), gl.STATIC_DRAW);
-    this.ibo = gl.createBuffer()!;
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.ibo);
-    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint8Array(all.buffer, meta.vbytes, meta.ibytes), gl.STATIC_DRAW);
+    this.owned = !shared;
+    this.bufs = shared ?? [upload(gl, all, meta.vbytes, meta.ibytes)];
+    const b0 = this.bufs.find(Boolean);
+    if (b0) gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, b0.ibo);
     this.ibuf = gl.createBuffer()!;
     gl.bindBuffer(gl.ARRAY_BUFFER, this.ibuf);
     gl.bufferData(gl.ARRAY_BUFFER, this.stage.byteLength, gl.DYNAMIC_DRAW);
-    for (const a of ['a_r0', 'a_r1', 'a_r2']) { gl.enableVertexAttribArray(this.loc[a]); gl.vertexAttribDivisor(this.loc[a], 1); }
-    gl.enableVertexAttribArray(this.loc.a_pos);
+    for (const a of ['a_r0', 'a_r1', 'a_r2']) { gl.enableVertexAttribArray(loc[a]); gl.vertexAttribDivisor(loc[a], 1); }
+    gl.enableVertexAttribArray(loc.a_pos);
     gl.bindVertexArray(null);
+  }
+
+  draw(loc: Loc, u: Uni, planes: number[][], eye: number[], focal: number, minPx: number): number {
+    const gl = this.gl, M = this.meta, rows = this.rows, sph = this.sph, stage = this.stage, pick = this.pick;
+    const nm = M.meshes.length, counts = new Int32Array(nm * 3);
+    let vis = 0;
+    for (const c of this.cells) {
+      const cxm = c[0] + M.cell / 2, cym = c[1] + M.cell / 2, czm = (c[2] + c[3]) / 2;
+      const rad = Math.hypot(M.cell / 2, M.cell / 2, (c[3] - c[2]) / 2) + c[4];
+      let inside = true;
+      for (const p of planes) if (p[0] * cxm + p[1] * czm + p[2] * cym + p[3] < -rad) { inside = false; break; }
+      if (!inside) continue;
+      const dc = Math.max(1, Math.hypot(cxm - eye[0], czm - eye[1], cym - eye[2]) - rad);
+      if ((c[4] * focal) / dc < minPx) continue;
+      for (let k = c[5], e = c[5] + c[6]; k < e; k++) {
+        const b = k * 4, x = sph[b], y = sph[b + 2], z = sph[b + 1], r = sph[b + 3];
+        let ok = true;
+        for (const p of planes) if (p[0] * x + p[1] * y + p[2] * z + p[3] < -r) { ok = false; break; }
+        if (!ok) continue;
+        const d = Math.max(1, Math.hypot(x - eye[0], y - eye[1], z - eye[2]) - r), s = (r * focal) / d;
+        if (s < minPx) continue;
+        const m = this.mesh[k], nl = M.meshes[m].lods.length;
+        const lod = Math.min(nl - 1, s > 160 ? 0 : s > 40 ? 1 : 2);
+        pick[vis++] = k * 4 + lod;
+        counts[m * 3 + lod]++;
+      }
+    }
+    if (!vis) return 0;
+    const starts = new Int32Array(nm * 3);
+    let acc = 0;
+    for (let i = 0; i < nm * 3; i++) { starts[i] = acc; acc += counts[i]; }
+    const fill = starts.slice();
+    for (let j = 0; j < vis; j++) {
+      const k = pick[j] >> 2, lod = pick[j] & 3, slot = fill[this.mesh[k] * 3 + lod]++;
+      stage.set(rows.subarray(k * 12, k * 12 + 12), slot * 12);
+    }
+    gl.bindVertexArray(this.vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.ibuf);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, stage, 0, acc * 12);
+    let tris = 0, bound = -1;
+    for (let i = 0; i < nm * 3; i++) {
+      const cnt = counts[i];
+      if (!cnt) continue;
+      const mesh = M.meshes[(i / 3) | 0], L = mesh.lods[i % 3], B = this.bufs[mesh.b ?? 0];
+      if ((mesh.b ?? 0) !== bound) { gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, B.ibo); bound = mesh.b ?? 0; }
+      gl.bindBuffer(gl.ARRAY_BUFFER, B.vbo);
+      gl.vertexAttribPointer(loc.a_pos, 3, gl.SHORT, true, 8, L.v);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.ibuf);
+      const base = starts[i] * 48;
+      gl.vertexAttribPointer(loc.a_r0, 4, gl.FLOAT, false, 48, base);
+      gl.vertexAttribPointer(loc.a_r1, 4, gl.FLOAT, false, 48, base + 16);
+      gl.vertexAttribPointer(loc.a_r2, 4, gl.FLOAT, false, 48, base + 32);
+      gl.uniform3fv(u.u_min, L.min);
+      gl.uniform3fv(u.u_scale, L.scale);
+      gl.uniform1i(u.u_mat, mesh.mat);
+      gl.drawElementsInstanced(gl.TRIANGLES, L.c, gl.UNSIGNED_SHORT, L.i, cnt);
+      tris += (L.c / 3) * cnt;
+    }
+    gl.bindVertexArray(null);
+    return tris;
+  }
+
+  dispose() {
+    const gl = this.gl;
+    gl.deleteVertexArray(this.vao);
+    gl.deleteBuffer(this.ibuf);
+    if (this.owned) for (const b of this.bufs) { gl.deleteBuffer(b.vbo); gl.deleteBuffer(b.ibo); }
+  }
+}
+
+function upload(gl: WebGL2RenderingContext, all: Uint8Array, vbytes: number, ibytes: number): Bufs {
+  const vbo = gl.createBuffer()!, ibo = gl.createBuffer()!;
+  gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+  gl.bufferData(gl.ARRAY_BUFFER, new Uint8Array(all.buffer, all.byteOffset, vbytes), gl.STATIC_DRAW);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint8Array(all.buffer, all.byteOffset + vbytes, ibytes), gl.STATIC_DRAW);
+  return { vbo, ibo };
+}
+
+export class Geo {
+  ready = false;
+  drawn = 0;
+  private disposed = false;
+  private base?: Pack;
+  private near = new Map<string, Pack | null>();
+  private detail?: GDetail;
+  private place: number[][] = [];
+  private bundles = new Map<number, Promise<Bufs>>();
+  private shared: Bufs[] = [];
+  private redraw: () => void = () => {};
+  private prog: WebGLProgram;
+  private red?: WebGLTexture;
+  private rad?: WebGLTexture;
+  private loc: Loc = {};
+  private u: Uni = {};
+  private clip = [0, 0, 0, 0];
+
+  constructor(private gl: WebGL2RenderingContext) {
+    this.prog = program(gl, VS, FS);
+    for (const a of ['a_pos', 'a_r0', 'a_r1', 'a_r2']) this.loc[a] = gl.getAttribLocation(this.prog, a);
+    for (const n of ['u_min', 'u_scale', 'u_vp', 'u_mat', 'u_red', 'u_rad', 'u_eye', 'u_span', 'u_clip']) this.u[n] = gl.getUniformLocation(this.prog, n);
+  }
+
+  async load(url: string, onReady: () => void, opts: { layout?: number; masks?: boolean; clip?: number[] } = {}) {
+    const gl = this.gl, masks = opts.masks !== false;
+    this.clip = opts.clip ?? [0, 0, 0, 0];
+    const [lib, red, rad] = await Promise.all([
+      library(url),
+      masks ? loadImage('./data/redness_mask.png') : null,
+      masks ? loadImage('./data/radiation_mask.png') : null,
+    ]);
+    if (this.disposed) return;
+    this.base = new Pack(gl, this.loc, lib, opts.layout);
+    this.detail = lib.meta.detail;
+    this.place = lib.meta.place?.[String(opts.layout ?? 0).padStart(2, '0')] ?? [];
+    this.redraw = onReady;
     const mask = (img: HTMLImageElement | null) => {
       const t = gl.createTexture()!;
       gl.bindTexture(gl.TEXTURE_2D, t);
@@ -225,18 +337,80 @@ export class Geo {
     onReady();
   }
 
+  update(x: number, y: number, dist: number) {
+    const D = this.detail;
+    if (!D || this.disposed || dist > NEAR_MAX_M) return;
+    const reach = Math.min(Math.max(dist * 0.9, 350), 1400), n = Math.max(1, Math.round(MAP_M / D.cell));
+    const want: [string, number][] = [];
+    for (let cy = 0; cy < n; cy++) for (let cx = 0; cx < n; cx++) {
+      const key = `${cx}_${cy}`;
+      if (!D.sectors[key]) continue;
+      const dx = Math.max(cx * D.cell - x, 0, x - (cx + 1) * D.cell), dy = Math.max(cy * D.cell - y, 0, y - (cy + 1) * D.cell);
+      const d = Math.hypot(dx, dy);
+      if (d <= reach) want.push([key, d]);
+    }
+    if (D.sets) this.place.forEach(([s, X, Y, , yaw], i) => {
+      const S = D.sets![String(s)];
+      if (!S) return;
+      const a = (yaw * Math.PI) / 180, c = Math.cos(a), sn = Math.sin(a);
+      const d = Math.max(0, Math.hypot(X + S.ctr[0] * c - S.ctr[1] * sn - x, Y + S.ctr[0] * sn + S.ctr[1] * c - y) - S.r);
+      if (d <= reach) want.push([`p${i}`, d]);
+    });
+    want.sort((a, b) => a[1] - b[1]);
+    for (const [key] of want) {
+      if (this.near.has(key)) continue;
+      this.near.set(key, null);
+      const at = key[0] === 'p' ? this.place[+key.slice(1)] : null;
+      const S = at ? D.sets![String(at[0])] : D.sectors[key];
+      Promise.all([binary(`./data/${S.file}`), ...S.b.map((b) => this.bundle(b))]).then(([raw]) => {
+        if (this.disposed || !this.near.has(key)) return;
+        const r = records(raw as Uint8Array, 0, S.count);
+        const meta: GMeta = { vbytes: 0, ibytes: 0, count: S.count, cell: 100, chunks: [], meshes: D.meshes, ...(at ? { fixed: [0, 0], sets: [[0, S.count]], place: { '00': [[0, at[1], at[2], at[3], at[4]]] } } : {}) };
+        this.near.set(key, new Pack(this.gl, this.loc, { meta, all: raw as Uint8Array, ...r }, 0, this.shared));
+        this.redraw();
+      }, () => this.near.delete(key));
+    }
+    if (this.near.size > NEAR_KEEP) {
+      const keep = new Set(want.map((w) => w[0]));
+      for (const [key, p] of this.near) {
+        if (this.near.size <= NEAR_KEEP) break;
+        if (keep.has(key)) continue;
+        p?.dispose();
+        this.near.delete(key);
+      }
+    }
+  }
+
+  private bundle(b: number): Promise<Bufs> {
+    let p = this.bundles.get(b);
+    if (!p) {
+      const B = this.detail!.bundles[b];
+      p = binary(`./data/${B.file}`).then((all) => {
+        const bufs = upload(this.gl, all, B.vbytes, B.ibytes);
+        this.shared[b] = bufs;
+        return bufs;
+      });
+      this.bundles.set(b, p);
+      p.catch(() => this.bundles.delete(b));
+    }
+    return p;
+  }
+
   dispose() {
     const gl = this.gl;
     this.disposed = true;
     this.ready = false;
-    if (this.vao) gl.deleteVertexArray(this.vao);
-    for (const b of [this.vbo, this.ibo, this.ibuf]) if (b) gl.deleteBuffer(b);
+    this.base?.dispose();
+    for (const p of this.near.values()) p?.dispose();
+    this.near.clear();
+    for (const b of this.shared) if (b) { gl.deleteBuffer(b.vbo); gl.deleteBuffer(b.ibo); }
+    this.shared = [];
     for (const t of [this.red, this.rad]) if (t) gl.deleteTexture(t);
   }
 
-  draw(vp: Float32Array, eye: number[], ex: number, focal: number, span: number) {
-    if (!this.ready) return;
-    const gl = this.gl, M = this.meta, rows = this.rows, sph = this.sph, stage = this.stage, pick = this.pick;
+  draw(vp: Float32Array, eye: number[], focal: number, span: number, dist = 0) {
+    if (!this.ready || !this.base) return;
+    const gl = this.gl;
     const planes: number[][] = [];
     const row = (i: number) => [vp[i], vp[4 + i], vp[8 + i], vp[12 + i]];
     const r0 = row(0), r1 = row(1), r2 = row(2), r3 = row(3);
@@ -245,69 +419,18 @@ export class Geo {
       const len = Math.hypot(p[0], p[1], p[2]);
       planes.push(p.map((x) => x / len));
     }
-    const ey = Math.max(ex, 1), nm = M.meshes.length, counts = new Int32Array(nm * 3);
-    let vis = 0;
-    for (const c of this.cells) {
-      const cxm = c[0] + M.cell / 2, cym = c[1] + M.cell / 2, czm = (c[2] + c[3]) / 2 * ex;
-      const rad = Math.hypot(M.cell / 2, M.cell / 2, (c[3] - c[2]) / 2 * ey) + c[4];
-      let inside = true;
-      for (const p of planes) if (p[0] * cxm + p[1] * czm + p[2] * cym + p[3] < -rad) { inside = false; break; }
-      if (!inside) continue;
-      const dc = Math.max(1, Math.hypot(cxm - eye[0], czm - eye[1], cym - eye[2]) - rad);
-      if ((c[4] * focal) / dc < 1.5) continue;
-      for (let k = c[5], e = c[5] + c[6]; k < e; k++) {
-        const b = k * 4, x = sph[b], y = sph[b + 2] * ex, z = sph[b + 1], r = sph[b + 3] * ey;
-        let ok = true;
-        for (const p of planes) if (p[0] * x + p[1] * y + p[2] * z + p[3] < -r) { ok = false; break; }
-        if (!ok) continue;
-        const d = Math.max(1, Math.hypot(x - eye[0], y - eye[1], z - eye[2]) - r), s = (r * focal) / d;
-        if (s < 1.5) continue;
-        const m = this.mesh[k], nl = M.meshes[m].lods.length;
-        const lod = Math.min(nl - 1, s > 160 ? 0 : s > 40 ? 1 : 2);
-        pick[vis++] = k * 4 + lod;
-        counts[m * 3 + lod]++;
-      }
-    }
-    const starts = new Int32Array(nm * 3);
-    let acc = 0;
-    for (let i = 0; i < nm * 3; i++) { starts[i] = acc; acc += counts[i]; }
-    const fill = starts.slice();
-    for (let j = 0; j < vis; j++) {
-      const k = pick[j] >> 2, lod = pick[j] & 3, slot = fill[this.mesh[k] * 3 + lod]++;
-      stage.set(rows.subarray(k * 12, k * 12 + 12), slot * 12);
-    }
     gl.useProgram(this.prog);
-    gl.bindVertexArray(this.vao);
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.ibuf);
-    gl.bufferSubData(gl.ARRAY_BUFFER, 0, stage, 0, acc * 12);
     gl.uniformMatrix4fv(this.u.u_vp, false, vp);
-    gl.uniform1f(this.u.u_ex, ex);
     gl.uniform3fv(this.u.u_eye, eye);
     gl.uniform1f(this.u.u_span, span);
+    gl.uniform4fv(this.u.u_clip, this.clip);
     gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, this.red!);
     gl.uniform1i(this.u.u_red, 2);
     gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, this.rad!);
     gl.uniform1i(this.u.u_rad, 3);
     gl.activeTexture(gl.TEXTURE0);
-    let tris = 0;
-    for (let i = 0; i < nm * 3; i++) {
-      const cnt = counts[i];
-      if (!cnt) continue;
-      const mesh = M.meshes[(i / 3) | 0], L = mesh.lods[i % 3];
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
-      gl.vertexAttribPointer(this.loc.a_pos, 3, gl.SHORT, true, 8, L.v);
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.ibuf);
-      const base = starts[i] * 48;
-      gl.vertexAttribPointer(this.loc.a_r0, 4, gl.FLOAT, false, 48, base);
-      gl.vertexAttribPointer(this.loc.a_r1, 4, gl.FLOAT, false, 48, base + 16);
-      gl.vertexAttribPointer(this.loc.a_r2, 4, gl.FLOAT, false, 48, base + 32);
-      gl.uniform3fv(this.u.u_min, L.min);
-      gl.uniform3fv(this.u.u_scale, L.scale);
-      gl.uniform1i(this.u.u_mat, mesh.mat);
-      gl.drawElementsInstanced(gl.TRIANGLES, L.c, gl.UNSIGNED_SHORT, L.i, cnt);
-      tris += (L.c / 3) * cnt;
-    }
+    let tris = this.base.draw(this.loc, this.u, planes, eye, focal, 1.5);
+    if (dist <= NEAR_MAX_M) for (const p of this.near.values()) if (p) tris += p.draw(this.loc, this.u, planes, eye, focal, 2);
     this.drawn = tris;
-    gl.bindVertexArray(null);
   }
 }

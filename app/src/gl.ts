@@ -84,7 +84,7 @@ export function fileTiles(ext: string): TileSource {
 }
 
 export function bundleTiles(prefix: string): TileSource {
-  const key = (z: number, x: number, y: number) => (z === 3 ? `${prefix}_3_${(y >> 2) * 2 + (x >> 2)}` : `${prefix}_${z}`);
+  const key = (z: number, x: number, y: number) => (z >= 3 ? `${prefix}_${z}_${(y >> 2) * (1 << (z - 2)) + (x >> 2)}` : `${prefix}_${z}`);
   return {
     tile: (z, x, y) => shared<Record<string, string>>(`./${key(z, x, y)}.json`)
       .then((b) => createImageBitmap(new Blob([fromB64(b[`${x}_${y}`])], { type: 'image/webp' }))),
