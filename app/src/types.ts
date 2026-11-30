@@ -87,7 +87,7 @@ export interface MapData {
   layouts?: number[];
   live?: number;
   size_m: number;
-  tiles: { levels: number; tile: number; ext: string; bundle?: string; drape?: string[] };
+  tiles: { levels: number; tile: number; ext: string; bundle?: string; drape?: string[]; drapeBundle?: string };
   terrain: { file: string; shape: [number, number]; step_m: number; tiles?: number; grid?: number[]; off?: number[]; land?: number[][]; origin?: number; holes?: string; none?: boolean; fix?: { idx: string; val: string } };
   nodes?: DDNodes;
   index?: Record<string, Record<string, string[]>>;

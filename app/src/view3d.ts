@@ -1,4 +1,4 @@
-import { program, loadImage, type TileSource } from './gl';
+import { program, loadImage, bundleTiles, type TileSource } from './gl';
 import { blob } from './data';
 import { MAP_M, Terrain } from './coords';
 import type { Layer, MapData, Pick } from './types';
@@ -234,9 +234,9 @@ export class View3D {
     }, () => {});
     const t = this.data.tiles.tile, n = 4096 / t, z = Math.round(Math.log2(n)), gl = this.gl;
     this.pending = n * n;
-    const own = new Set(this.data.tiles.drape ?? []);
+    const own = new Set(this.data.tiles.drape ?? []), dsrc = this.data.tiles.drapeBundle ? bundleTiles(this.data.tiles.drapeBundle) : null;
     for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) {
-      const tile = own.has(`${x}_${y}`) ? blob(`./tiles/drape/${z}/${x}_${y}.webp`).then((b) => createImageBitmap(b)) : this.src.tile(z, x, y);
+      const tile = dsrc ? dsrc.tile(z, x, y) : own.has(`${x}_${y}`) ? blob(`./tiles/drape/${z}/${x}_${y}.webp`).then((b) => createImageBitmap(b)) : this.src.tile(z, x, y);
       tile.then((img) => {
         if (!this.disposed) {
           gl.bindTexture(gl.TEXTURE_2D, this.drape);
