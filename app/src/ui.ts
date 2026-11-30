@@ -15,16 +15,16 @@ export interface UIHooks {
 }
 
 const DEFAULT_ON = new Set(['trade', 'outpost', 'fortress', 'wreck', 'ecolab', 'crash', 'spice', 'arrive']);
-const DEFAULT_ON_DD = new Set(['taxi', 'wreck', 'ecolab', 'spicem', 'arrive']);
+const DEFAULT_ON_DD = new Set(['taxi', 'wreck', 'ecolab', 'spicem', 'spicel', 'arrive']);
 const DEFAULT_ON_OM = new Set(['gate', 'poi', 'landing']);
 const GROUP_ORDER = ['Overland', 'Locations', 'Dynamic events', 'Travel'];
-const LAYER_ORDER = ['taxi', 'trade', 'outpost', 'camp', 'fortress', 'wreck', 'ecolab', 'cave', 'altar', 'control', 'house', 'quarter', 'crash', 'spice', 'spicem', 'flour', 'arrive', 'exit', 'desert', 'rock', 'orni', 'buggy', 'npc', 'contract', 'loot'];
+const LAYER_ORDER = ['taxi', 'trade', 'outpost', 'camp', 'fortress', 'wreck', 'ecolab', 'cave', 'altar', 'control', 'house', 'quarter', 'crash', 'spice', 'spicem', 'spicel', 'flour', 'arrive', 'exit', 'desert', 'rock', 'orni', 'buggy', 'npc', 'contract', 'loot'];
 const SINGULAR: Record<string, string> = {
   trade: 'Trading post', outpost: 'Enemy outpost', camp: 'Enemy camp', fortress: 'Fortress', wreck: 'Shipwreck', ecolab: 'Imperial Testing Station',
   cave: 'Cave', altar: 'Cave altar', control: 'Control point', house: 'House representative', quarter: 'Quartermaster', crash: 'Crashed-ship site',
   spice: 'Small spice field', flour: 'Flour sand field', desert: 'Desert encounter slot', rock: 'Rock-island encounter slot', orni: 'Ornithopter spawn slot',
   buggy: 'Buggy spawn slot', npc: 'NPC spawn point', contract: 'Contract target', loot: 'Loot spawner',
-  taxi: 'Taxi service', spicem: 'Medium spice field', arrive: 'Overmap arrival', exit: 'Exit to the overmap',
+  taxi: 'Taxi service', spicem: 'Medium spice field', spicel: 'Large spice field', arrive: 'Overmap arrival', exit: 'Exit to the overmap',
   gate: 'Entry gate', landing: 'Exit landing', poi: 'Overland place',
 };
 const GOAL = 10000;
@@ -326,14 +326,16 @@ export class UI {
     }
     const r = L.rule;
     if (r) {
-      const parts: string[] = [];
-      if (r.max) parts.push(`up to ${r.max} at once`);
-      if (r.every) parts.push(`one new every ${r.every} min`);
+      const one = r.max === 1, parts: string[] = [];
+      if (r.max) parts.push(one ? 'one at a time' : `up to ${r.max} at once`);
+      if (r.every) parts.push(one ? `the next about ${r.every} min after the last ends` : `one new every ${r.every} min`);
       if (r.life) parts.push(`${r.every ? 'switches off after' : 'lasts'} ${r.life} min${r.every ? ' untouched' : ''}`);
       if (r.cd) parts.push(`${r.cd} min between spawns`);
       if (r.near === false) parts.push('spawns with nobody near');
       lines.push(`<dt>Spawns</dt><dd>${parts.join(' · ')}</dd>`);
+      if (r.warn) lines.push(`<dt>Warning</dt><dd>bubbling sand and geysers for up to ${r.warn} min before the blow</dd>`);
     }
+    for (const [k, v] of L.notes ?? []) lines.push(`<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`);
     const lead = p.desc || p.img ? `<div class="lead">${p.img ? `<img src="${esc(p.img)}" alt="">` : ''}${p.desc ? `<p>${esc(p.desc)}</p>` : ''}</div>` : '';
     this.open(this.icon(p.icon ?? L.icon, 22), title, meta, lines, lead);
   }

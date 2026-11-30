@@ -1,7 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{env, fs, thread};
 
 const PORTS: [u16; 4] = [47816, 47817, 47818, 47819];
+const LAN_PORTS: [u16; 4] = [47826, 47827, 47828, 47829];
 const IDLE_SECS: u64 = 600;
 const ALIVE: &str = "/__alive";
 
@@ -25,10 +26,15 @@ fn main() {
         fail(&format!("The map files were not found in {}", root.display()));
     }
     let open = !args.iter().any(|a| a == "--no-browser");
-    for port in PORTS {
-        match TcpListener::bind(("127.0.0.1", port)) {
-            Ok(listener) => return serve(listener, port, root, open),
+    let lan = args.iter().any(|a| a == "--lan");
+    let (ip, ports) = if lan { (Ipv4Addr::UNSPECIFIED, LAN_PORTS) } else { (Ipv4Addr::LOCALHOST, PORTS) };
+    for port in ports {
+        match TcpListener::bind((ip, port)) {
+            Ok(listener) => return serve(listener, port, root, open, lan),
             Err(_) if ours(port) => {
+                if lan {
+                    phone(port);
+                }
                 if open {
                     browse(port);
                 }
@@ -37,7 +43,7 @@ fn main() {
             Err(_) => continue,
         }
     }
-    fail("No free local port for the map (47816-47819).");
+    fail(&format!("No free port for the map ({}-{}).", ports[0], ports[3]));
 }
 
 fn default_root() -> PathBuf {
@@ -51,7 +57,7 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-fn serve(listener: TcpListener, port: u16, root: PathBuf, open: bool) {
+fn serve(listener: TcpListener, port: u16, root: PathBuf, open: bool, lan: bool) {
     let last = Arc::new(AtomicU64::new(now()));
     let watch = Arc::clone(&last);
     thread::spawn(move || loop {
@@ -60,13 +66,40 @@ fn serve(listener: TcpListener, port: u16, root: PathBuf, open: bool) {
             std::process::exit(0);
         }
     });
+    if lan {
+        thread::spawn(move || phone(port));
+    }
     if open {
         browse(port);
     }
     let root = Arc::new(root);
     for stream in listener.incoming().flatten() {
         let (root, last) = (Arc::clone(&root), Arc::clone(&last));
-        thread::spawn(move || handle(stream, &root, port, &last));
+        thread::spawn(move || handle(stream, &root, port, lan, &last));
+    }
+}
+
+fn lan_ip() -> Option<Ipv4Addr> {
+    let s = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    s.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
+    match s.local_addr().ok()?.ip() {
+        IpAddr::V4(a) if a.is_private() || a.is_link_local() => Some(a),
+        _ => None,
+    }
+}
+
+fn lan_host(host: &str, port: u16) -> bool {
+    let Some((ip, p)) = host.rsplit_once(':') else { return false };
+    p.parse::<u16>().ok() == Some(port) && ip.parse::<Ipv4Addr>().is_ok_and(|a| a.is_private() || a.is_link_local())
+}
+
+fn phone(port: u16) {
+    match lan_ip() {
+        Some(ip) => notify(
+            &format!("On your phone, open\n\nhttp://{ip}:{port}\n\nThe phone must be on the same Wi-Fi as this computer. The map keeps running while it is open on either."),
+            false,
+        ),
+        None => notify("This computer has no local network address. Connect it to the same Wi-Fi as your phone and start the phone mode again.", true),
     }
 }
 
@@ -81,7 +114,7 @@ fn ours(port: u16) -> bool {
     BufReader::new(s).read_line(&mut line).is_ok() && line.starts_with("HTTP/1.1 204")
 }
 
-fn handle(stream: TcpStream, root: &Path, port: u16, last: &AtomicU64) {
+fn handle(stream: TcpStream, root: &Path, port: u16, lan: bool, last: &AtomicU64) {
     stream.set_read_timeout(Some(Duration::from_secs(60))).ok();
     let Ok(mut out) = stream.try_clone() else { return };
     let mut reader = BufReader::new(stream);
@@ -120,7 +153,7 @@ fn handle(stream: TcpStream, root: &Path, port: u16, last: &AtomicU64) {
         let target = parts.next().unwrap_or("/");
         let head = method == "HEAD";
         let path = target.split(['?', '#']).next().unwrap_or("/");
-        let sent = if !hosts.contains(&host) {
+        let sent = if !hosts.contains(&host) && !(lan && lan_host(&host, port)) {
             reply(&mut out, "403 Forbidden", "text/plain", b"Forbidden", None, head)
         } else if method != "GET" && !head {
             reply(&mut out, "405 Method Not Allowed", "text/plain", b"Method not allowed", None, false)
@@ -225,20 +258,67 @@ fn browse(port: u16) {
     let _ = Command::new("xdg-open").arg(&url).spawn();
 }
 
-#[cfg(windows)]
 fn fail(msg: &str) -> ! {
+    notify(msg, true);
+    std::process::exit(1)
+}
+
+#[cfg(windows)]
+fn notify(msg: &str, error: bool) {
     #[link(name = "user32")]
     extern "system" {
         fn MessageBoxW(hwnd: *mut core::ffi::c_void, text: *const u16, caption: *const u16, kind: u32) -> i32;
     }
     let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
     let (text, caption) = (wide(msg), wide("Dune Awakening Map"));
-    unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), 0x10) };
-    std::process::exit(1)
+    unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), if error { 0x10 } else { 0x40 }) };
 }
 
 #[cfg(not(windows))]
-fn fail(msg: &str) -> ! {
+fn notify(msg: &str, _error: bool) {
     eprintln!("{msg}");
-    std::process::exit(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lan_hosts() {
+        assert!(lan_host("192.168.1.23:47826", 47826));
+        assert!(lan_host("10.0.0.5:47826", 47826));
+        assert!(lan_host("172.20.1.2:47826", 47826));
+        assert!(!lan_host("192.168.1.23:47827", 47826));
+        assert!(!lan_host("8.8.8.8:47826", 47826));
+        assert!(!lan_host("evil.example:47826", 47826));
+        assert!(!lan_host("192.168.1.23", 47826));
+    }
+
+    #[test]
+    fn lan_mode_serves_lan_hosts_only() {
+        let dir = env::temp_dir().join(format!("dune-map-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("index.html"), "ok").unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let root = dir.clone();
+        thread::spawn(move || {
+            let last = AtomicU64::new(now());
+            for s in listener.incoming().flatten() {
+                handle(s, &root, port, true, &last);
+            }
+        });
+        let get = |host: &str| {
+            let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+            write!(s, "GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").unwrap();
+            let mut line = String::new();
+            BufReader::new(s).read_line(&mut line).unwrap();
+            line
+        };
+        assert!(get(&format!("192.168.1.23:{port}")).starts_with("HTTP/1.1 200"));
+        assert!(get(&format!("127.0.0.1:{port}")).starts_with("HTTP/1.1 200"));
+        assert!(get(&format!("evil.example:{port}")).starts_with("HTTP/1.1 403"));
+        assert!(get(&format!("203.0.113.9:{port}")).starts_with("HTTP/1.1 403"));
+        fs::remove_dir_all(&dir).ok();
+    }
 }

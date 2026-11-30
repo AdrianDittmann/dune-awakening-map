@@ -20,6 +20,7 @@ New-Item -ItemType Directory -Force (Join-Path $stage 'app') -ErrorAction Stop |
 Copy-Item (Join-Path $root 'app\dist\*') (Join-Path $stage 'app') -Recurse -ErrorAction Stop
 Remove-Item (Join-Path $stage 'app\page.html') -ErrorAction SilentlyContinue
 Copy-Item (Join-Path $root 'launcher\target\release\dune-awakening-map.exe') (Join-Path $stage 'Dune Awakening Map.exe') -ErrorAction Stop
+Copy-Item (Join-Path $root 'launcher\Open on phone.cmd') $stage -ErrorAction Stop
 Copy-Item (Join-Path $root 'LICENSE') $stage -ErrorAction Stop
 
 $zip = Join-Path $Out "$name-windows.zip"

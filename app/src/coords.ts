@@ -80,7 +80,7 @@ export class Terrain {
     return new Terrain(h, n, step);
   }
 
-  static async compose(url: string, grid: number[], off: number[], tiles: number, landUrl?: string, places?: number[][]): Promise<Terrain> {
+  static async compose(url: string, grid: number[], off: number[], tiles: number, landUrl?: string, places?: number[][], origin = 0, size = 0): Promise<Terrain> {
     const [t, L] = await Promise.all([library(url), landUrl && places ? land(landUrl) : Promise.resolve(null)]), raw = t.raw;
     const m = t.n - 1, n = tiles * m + 1, h = new Float32Array(n * n), per = t.n * t.n;
     const at = (p: number, r: number, c: number) => (raw[p * per + r * t.n + c] - 32768) / 128;
@@ -90,11 +90,25 @@ export class Terrain {
       for (let r = 0; r < t.n; r++) for (let c = 0; c < t.n; c++) h[(ty * m + r) * n + tx * m + c] = at(grid[k], r, c) + off[k];
     }
     Terrain.shieldRamp(h, n, m, tiles, off, t.step, at, Array.from({ length: 16 }, (_, i) => t.names.indexOf(`SoS_Arrakis_DunesLow04_x${i % 4}_y${i >> 2}`)));
+    const k = size || n, g = origin || k !== n ? Terrain.shift(h, n, k, -origin / t.step) : h;
     if (L && places) {
-      if (L.fixed) Terrain.patch(h, n, t.step, L, L.fixed, 0, 0, 0, 0);
-      for (const [s, x, y, z, yaw] of places) { const P = L.sets[s]; if (P) Terrain.patch(h, n, t.step, L, P, x, y, z, yaw); }
+      if (L.fixed) Terrain.patch(g, k, t.step, L, L.fixed, 0, 0, 0, 0);
+      for (const [s, x, y, z, yaw] of places) { const P = L.sets[s]; if (P) Terrain.patch(g, k, t.step, L, P, x, y, z, yaw); }
     }
-    return new Terrain(h, n, t.step);
+    return new Terrain(g, k, t.step);
+  }
+
+  private static shift(h: Float32Array, n: number, k: number, s: number): Float32Array {
+    const out = new Float32Array(k * k), i0 = Math.floor(s), f = s - i0, last = n - 1;
+    const at = (i: number) => Math.min(Math.max(i, 0), last);
+    for (let r = 0; r < k; r++) {
+      const ra = at(r + i0) * n, rb = at(r + i0 + 1) * n;
+      for (let c = 0; c < k; c++) {
+        const ca = at(c + i0), cb = at(c + i0 + 1);
+        out[r * k + c] = (h[ra + ca] * (1 - f) + h[ra + cb] * f) * (1 - f) + (h[rb + ca] * (1 - f) + h[rb + cb] * f) * f;
+      }
+    }
+    return out;
   }
 
   private static patch(h: Float32Array, n: number, step: number, L: Land, P: Patch, X: number, Y: number, Z: number, yaw: number) {

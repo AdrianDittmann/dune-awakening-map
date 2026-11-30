@@ -26,6 +26,7 @@ export interface Rule {
   cd?: number | null;
   every?: number;
   grow?: number;
+  warn?: number;
   near?: boolean;
 }
 
@@ -38,6 +39,8 @@ export interface Layer {
   size: number;
   points: Point[];
   hidden?: boolean;
+  ground?: boolean;
+  notes?: [string, string][];
 }
 
 export interface Resource {
@@ -78,7 +81,7 @@ export interface MapData {
   live?: number;
   size_m: number;
   tiles: { levels: number; tile: number; ext: string; bundle?: string };
-  terrain: { file: string; shape: [number, number]; step_m: number; tiles?: number; grid?: number[]; off?: number[]; land?: number[][] };
+  terrain: { file: string; shape: [number, number]; step_m: number; tiles?: number; grid?: number[]; off?: number[]; land?: number[][]; origin?: number };
   nodes?: DDNodes;
   index?: Record<string, Record<string, string[]>>;
   labels?: { text: string; x: number; y: number; big?: boolean }[];

@@ -7,7 +7,8 @@ Places carry the game's own icons and names. Resource spots show what can spawn 
 ![Hagga Basin, Deep Desert and Overland](docs/maps.webp)
 
 - Windows: download [Dune-Awakening-Map-windows.zip](https://github.com/AdrianDittmann/dune-awakening-map/releases/latest/download/Dune-Awakening-Map-windows.zip), extract it and run `Dune Awakening Map.exe`. The map opens in the default browser, and the program stops 10 minutes after the tab is closed. It is not code-signed: if SmartScreen stops it, choose More info, then Run anyway.
-- Other systems: serve the zip's `app` folder with any static web server, for example `python3 -m http.server 47816 --bind 127.0.0.1 --directory app`, and open `http://127.0.0.1:47816`.
+- On a phone: run `Open on phone.cmd` from the same folder on the Windows computer and allow the map on private networks when Windows asks. A message shows the address to open on a phone connected to the same Wi-Fi.
+- Other systems: serve the zip's `app` folder with any static web server, for example `python3 -m http.server 47816 --bind 127.0.0.1 --directory app`, and open `http://127.0.0.1:47816`. For a phone on the same network, bind to `0.0.0.0` instead and open the computer's local address, such as `http://192.168.1.20:47816`.
 - The app runs in the browser and does not touch the game. The Deep Desert layout of the current week is marked from [`live.json`](live.json), which holds its number (0-11, shown as 1-12) and the time it went live.
 
 ## Build

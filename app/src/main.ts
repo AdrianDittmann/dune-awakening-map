@@ -69,7 +69,7 @@ async function loadHagga(id: WorldId): Promise<Loaded> {
     };
     nodes.set(rid, [pts(v.b64_fixed), pts(v.b64_shared, v.b64_chance ? fromB64(v.b64_chance) : undefined)]);
   }
-  for (const L of data.layers) for (const p of L.points) p.g = terrain.at(p.x, p.y);
+  for (const L of data.layers) for (const p of L.points) { p.g = terrain.at(p.x, p.y); if (L.ground) p.z = p.g; }
   for (const r of data.resources) for (const p of r.spots) p.z = p.g = terrain.at(p.x, p.y);
   return { id, data, terrain, all: [...data.layers, ...resourceLayers(data, nodes)], src: fileTiles(data.tiles.ext) };
 }
@@ -82,7 +82,7 @@ async function loadDeep(id: WorldId): Promise<Loaded> {
   data.index = index;
   data.live = Date.now() < LIVE.since + WEEK ? LIVE.layout : undefined;
   const t = data.terrain;
-  const terrain = await Terrain.compose(`./${t.file}`, t.grid!, t.off!, t.tiles!, t.land ? './data/dd/land.json' : undefined, t.land);
+  const terrain = await Terrain.compose(`./${t.file}`, t.grid!, t.off!, t.tiles!, t.land ? './data/dd/land.json' : undefined, t.land, t.origin, t.shape[0]);
   const nd = data.nodes!, groups: Record<string, Uint16Array> = { Minerals: u16(nd.Minerals), Scrap: u16(nd.Scrap) };
   const nodes = new Map<string, [Point[], Point[]]>();
   for (const r of data.resources) {
@@ -100,7 +100,7 @@ async function loadDeep(id: WorldId): Promise<Loaded> {
     }
     if (fixed.length || shared.length) nodes.set(r.id, [fixed, shared]);
   }
-  for (const L of data.layers) for (const p of L.points) p.g = terrain.at(p.x, p.y);
+  for (const L of data.layers) for (const p of L.points) { p.g = terrain.at(p.x, p.y); if (L.ground) p.z = p.g; }
   for (const r of data.resources) for (const p of r.spots) p.z = p.g = terrain.at(p.x, p.y);
   return { id, data, terrain, all: [...data.layers, ...resourceLayers(data, nodes)], src: bundleTiles(data.tiles.bundle!) };
 }
