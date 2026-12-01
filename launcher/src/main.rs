@@ -27,11 +27,19 @@ fn main() {
     }
     let open = !args.iter().any(|a| a == "--no-browser");
     let lan = args.iter().any(|a| a == "--lan");
+    let child = args.iter().any(|a| a == "--serve");
     let (ip, ports) = if lan { (Ipv4Addr::UNSPECIFIED, LAN_PORTS) } else { (Ipv4Addr::LOCALHOST, PORTS) };
+    #[cfg(unix)]
+    if !child {
+        return detach(&args, &ports, open, lan);
+    }
     for port in ports {
         match TcpListener::bind((ip, port)) {
-            Ok(listener) => return serve(listener, port, root, open, lan),
+            Ok(listener) => return serve(listener, port, root, open, lan && !child),
             Err(_) if ours(port) => {
+                if child {
+                    return;
+                }
                 if lan {
                     phone(port);
                 }
@@ -46,10 +54,46 @@ fn main() {
     fail(&format!("No free port for the map ({}-{}).", ports[0], ports[3]));
 }
 
+#[cfg(unix)]
+fn detach(args: &[String], ports: &[u16; 4], open: bool, lan: bool) {
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    let running = || ports.iter().copied().find(|&p| ours(p));
+    let port = match running() {
+        Some(p) => p,
+        None => {
+            let Ok(exe) = env::current_exe() else { fail("The map could not find its own program file.") };
+            let started = Command::new(exe)
+                .args(&args[1..])
+                .args(["--serve", "--no-browser"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0)
+                .spawn();
+            if started.is_err() {
+                fail("The map server could not be started.");
+            }
+            let found = (0..60).find_map(|_| {
+                thread::sleep(Duration::from_millis(100));
+                running()
+            });
+            found.unwrap_or_else(|| fail(&format!("No free port for the map ({}-{}).", ports[0], ports[3])))
+        }
+    };
+    if lan {
+        phone(port);
+    }
+    if open {
+        browse(port);
+    }
+}
+
 fn default_root() -> PathBuf {
-    env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("app")))
+    let dir = env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default();
+    [dir.join("app"), dir.join("../Resources/app"), dir.join("../../../app")]
+        .into_iter()
+        .find(|p| p.join("index.html").is_file())
         .unwrap_or_else(|| PathBuf::from("app"))
 }
 
@@ -274,7 +318,23 @@ fn notify(msg: &str, error: bool) {
     unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), if error { 0x10 } else { 0x40 }) };
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn notify(msg: &str, error: bool) {
+    let script = format!(
+        "display dialog {} with title \"Dune Awakening Map\" buttons {{\"OK\"}} default button \"OK\" with icon {}",
+        apple_string(msg),
+        if error { "stop" } else { "note" }
+    );
+    let _ = Command::new("/usr/bin/osascript").args(["-e", &script]).status();
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn apple_string(s: &str) -> String {
+    let parts: Vec<String> = s.split('\n').map(|l| format!("\"{}\"", l.replace('\\', "\\\\").replace('"', "\\\""))).collect();
+    parts.join(" & return & ")
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 fn notify(msg: &str, _error: bool) {
     eprintln!("{msg}");
 }
@@ -282,6 +342,13 @@ fn notify(msg: &str, _error: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apple_strings() {
+        assert_eq!(apple_string("a"), "\"a\"");
+        assert_eq!(apple_string("say \"hi\"\nC:\\x"), "\"say \\\"hi\\\"\" & return & \"C:\\\\x\"");
+        assert_eq!(apple_string("\n"), "\"\" & return & \"\"");
+    }
 
     #[test]
     fn lan_hosts() {
