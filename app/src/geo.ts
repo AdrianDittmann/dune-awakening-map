@@ -67,6 +67,8 @@ void main() {
     base = vec3(0.66, 0.60, 0.52);
   } else if (u_mat == 4) {
     base = vec3(0.70, 0.58, 0.42);
+  } else if (u_mat == 5) {
+    base = mix(vec3(0.80, 0.63, 0.45), vec3(0.74, 0.40, 0.22), texture(u_red, uv).r);
   } else {
     base = vec3(0.58, 0.56, 0.53);
   }
@@ -310,7 +312,7 @@ export class Geo {
 
   async load(url: string, onReady: () => void, opts: { layout?: number; masks?: boolean; clip?: number[] } = {}) {
     const gl = this.gl, masks = opts.masks !== false;
-    this.clip = opts.clip ?? [0, 0, 0, 0];
+    this.clip = opts.clip ?? [0, 0, MAP_M, MAP_M];
     const [lib, red, rad] = await Promise.all([
       library(url),
       masks ? loadImage('./data/redness_mask.png') : null,

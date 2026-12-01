@@ -1,7 +1,8 @@
 import { program, loadImage, texture, type TileSource } from './gl';
-import { MAP_M, SECTOR_M } from './coords';
+import { MAP_M, gridLines } from './coords';
 import type { Markers } from './markers';
 import type { Layer, MapData, Pick } from './types';
+import { HAZ_GLSL, Lines, type HazOn } from './hazard';
 
 const QUAD_VS = `#version 300 es
 in vec2 a;
@@ -33,6 +34,15 @@ uniform vec4 u_color;
 out vec4 o;
 void main() { o = u_color; }`;
 
+const HAZ_FS = `#version 300 es
+precision highp float;
+${HAZ_GLSL}
+uniform float u_mpp;
+uniform float u_size;
+in vec2 v_uv;
+out vec4 o;
+void main() { o = hazard(v_uv * u_size, v_uv, u_mpp); }`;
+
 interface Tile { tex?: WebGLTexture; loading: boolean; z: number; used: number }
 const KEEP_TILES = 40;
 
@@ -48,6 +58,10 @@ export class Map2D {
   selected: Pick | null = null;
   pin: { x: number; y: number } | null = null;
   grid = true;
+  haz: HazOn = { q: true, d: true };
+  private hazTex: WebGLTexture | null = null;
+  private hazProg: WebGLProgram | null = null;
+  private lines: Lines | null = null;
   private tiles = new Map<string, Tile>();
   private tick = 0;
   private overTex = new Map<string, WebGLTexture | 'loading'>();
@@ -73,11 +87,7 @@ export class Map2D {
     const qa = gl.getAttribLocation(this.quadProg, 'a');
     gl.enableVertexAttribArray(qa);
     gl.vertexAttribPointer(qa, 2, gl.FLOAT, false, 0, 0);
-    const lines: number[] = [];
-    for (let k = 0; k <= MAP_M / SECTOR_M; k++) {
-      const v = k * SECTOR_M;
-      lines.push(v, 0, v, MAP_M, 0, v, MAP_M, v);
-    }
+    const lines = gridLines();
     this.lineCount = lines.length / 2;
     this.lineVao = gl.createVertexArray()!;
     gl.bindVertexArray(this.lineVao);
@@ -89,6 +99,16 @@ export class Map2D {
     gl.enableVertexAttribArray(la);
     gl.vertexAttribPointer(la, 2, gl.FLOAT, false, 0, 0);
     gl.bindVertexArray(null);
+    if (data.exits?.length) this.lines = new Lines(gl, data.exits.map((e) => e.path));
+    const hz = data.hazards;
+    if (hz) {
+      this.hazProg = program(gl, QUAD_VS, HAZ_FS);
+      loadImage(`./${hz.tex}`).then((img) => {
+        if (this.disposed) return;
+        this.hazTex = texture(gl, img, false);
+        this.redraw();
+      }, () => {});
+    }
   }
 
   private fitted = false;
@@ -199,6 +219,8 @@ export class Map2D {
     this.disposed = true;
     for (const t of this.tiles.values()) if (t.tex) gl.deleteTexture(t.tex);
     for (const t of this.overTex.values()) if (t !== 'loading') gl.deleteTexture(t);
+    if (this.hazTex) gl.deleteTexture(this.hazTex);
+    this.lines?.dispose();
     for (const b of this.buffers) gl.deleteBuffer(b);
     gl.deleteVertexArray(this.quadVao);
     gl.deleteVertexArray(this.lineVao);
@@ -272,6 +294,20 @@ export class Map2D {
       gl.uniform4f(uRect, 0, 0, MAP_M, MAP_M);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     }
+    if (this.hazTex && this.hazProg && this.data.hazards && (this.haz.q || this.haz.d)) {
+      const p = this.hazProg, u = (n: string) => gl.getUniformLocation(p, n);
+      gl.useProgram(p);
+      gl.uniform4fv(u('u_view'), view);
+      gl.uniform4f(u('u_rect'), 0, 0, MAP_M, MAP_M);
+      gl.bindTexture(gl.TEXTURE_2D, this.hazTex);
+      gl.uniform1i(u('u_haz'), 0);
+      gl.uniform2f(u('u_hazOn'), this.haz.q ? 1 : 0, this.haz.d ? 1 : 0);
+      gl.uniform1f(u('u_hazRange'), this.data.hazards.range);
+      gl.uniform1f(u('u_dpr'), this.dpr);
+      gl.uniform1f(u('u_mpp'), 1 / (this.ppm * this.dpr));
+      gl.uniform1f(u('u_size'), MAP_M);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    }
     if (this.grid) {
       gl.useProgram(this.lineProg);
       gl.uniform4fv(gl.getUniformLocation(this.lineProg, 'u_view'), view);
@@ -279,6 +315,7 @@ export class Map2D {
       gl.bindVertexArray(this.lineVao);
       gl.drawArrays(gl.LINES, 0, this.lineCount);
     }
+    if (this.lines && this.layers.has('exit')) this.lines.draw2d(view, this.w, this.h, this.dpr);
     const k = this.iconScale(), d = this.dpr, m = this.markers;
     if (m.begin2d(view)) {
       for (const L of this.order) if (this.layers.has(L.id) && !L.hidden) m.layer(L.id, L.size * k * d);

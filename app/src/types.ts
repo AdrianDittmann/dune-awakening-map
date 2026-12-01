@@ -89,7 +89,7 @@ export interface MapData {
   live?: number;
   size_m: number;
   tiles: { levels: number; tile: number; ext: string; bundle?: string; drape?: string[]; drapeBundle?: string };
-  terrain: { file: string; shape: [number, number]; step_m: number; tiles?: number; grid?: number[]; off?: number[]; land?: number[][]; origin?: number; holes?: string; none?: boolean; fix?: { idx: string; val: string } };
+  terrain: { file: string; shape: [number, number]; step_m: number; tiles?: number; grid?: number[]; off?: number[]; land?: number[][]; origin?: number; holes?: string; holes_x0?: number; none?: boolean; fix?: { idx: string; val: string } };
   nodes?: DDNodes;
   index?: Record<string, Record<string, string[]>>;
   labels?: { text: string; x: number; y: number; big?: boolean }[];
@@ -98,6 +98,8 @@ export interface MapData {
   tracker: { id: string; icon: number; name: string }[];
   masks: string[];
   layers: Layer[];
+  hazards?: { tex: string; range: number; k?: number; shapes: number[][]; clip?: Record<string, number[][]>; buried?: number[][] };
+  exits?: { sec: string; path: number[][] }[];
 }
 
 export interface Pick { layer: string; index: number }

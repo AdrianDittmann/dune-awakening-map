@@ -1,5 +1,6 @@
-import { gridRef, parseGrid, sectorName, MAP_M, SECTOR_M, HAGGA } from './coords';
+import { gridRef, parseGrid, sectorName, sectorCorner, MAP_M, SECTOR_M, HAGGA } from './coords';
 import type { Catalog, CNpc, Icons, Layer, MapData, Point, Resource } from './types';
+import { hazardAt } from './hazard';
 
 export type WorldName = 'hagga' | 'dd' | 'om' | 'arrakeen' | 'harko';
 
@@ -18,29 +19,38 @@ export interface UIHooks {
   goto(w: WorldName, layer: string, sub: string, region?: string): void;
 }
 
-const DEFAULT_ON = new Set(['trade', 'outpost', 'fortress', 'wreck', 'ecolab', 'crash', 'spice', 'treasure', 'arrive']);
-const DEFAULT_ON_DD = new Set(['taxi', 'wreck', 'ecolab', 'spicem', 'spicel', 'arrive']);
+const DEFAULT_ON = new Set(['trade', 'outpost', 'fortress', 'wreck', 'ecolab', 'poi', 'crash', 'spice', 'flour', 'treasure', 'quickcave', 'arrive', 'exit']);
+const DEFAULT_ON_DD = new Set(['taxi', 'wreck', 'ecolab', 'spicem', 'spicel', 'quickcave', 'arrive', 'exit']);
 const DEFAULT_ON_OM = new Set(['gate', 'poi', 'landing']);
-const GROUP_ORDER = ['Overland', 'Locations', 'Dynamic events', 'Travel'];
-const LAYER_ORDER = ['taxi', 'trade', 'outpost', 'camp', 'fortress', 'wreck', 'ecolab', 'cave', 'altar', 'control', 'house', 'quarter', 'crash', 'spice', 'spicem', 'spicel', 'flour', 'arrive', 'exit', 'desert', 'rock', 'orni', 'buggy', 'npc', 'contract', 'loot'];
+const GROUP_ORDER = ['Overland', 'Locations', 'Dynamic events', 'Hazards', 'Travel'];
+const LAYER_ORDER = ['taxi', 'trade', 'outpost', 'camp', 'fortress', 'wreck', 'ecolab', 'cave', 'altar', 'control', 'house', 'quarter', 'crash', 'spice', 'spicem', 'spicel', 'flour', 'quickcave', 'arrive', 'exit', 'desert', 'rock', 'orni', 'buggy', 'npc', 'contract', 'loot'];
 const SINGULAR: Record<string, string> = {
   trade: 'Trading post', outpost: 'Enemy outpost', camp: 'Enemy camp', fortress: 'Fortress', wreck: 'Shipwreck', ecolab: 'Imperial Testing Station',
   cave: 'Cave', altar: 'Cave altar', control: 'Control point', house: 'House representative', quarter: 'Quartermaster', crash: 'Crashed-ship site',
   spice: 'Small spice field', flour: 'Flour sand field', treasure: 'Treasure hotspot', desert: 'Desert encounter slot', rock: 'Rock-island encounter slot', orni: 'Ornithopter spawn slot',
   buggy: 'Buggy spawn slot', npc: 'NPC spawn point', contract: 'Contract target', loot: 'Loot spawner',
-  taxi: 'Taxi service', spicem: 'Medium spice field', spicel: 'Large spice field', arrive: 'Overmap arrival', exit: 'Exit to the overmap',
+  taxi: 'Taxi service', spicem: 'Medium spice field', spicel: 'Large spice field', arrive: 'Overmap arrival', exit: 'Exit to the overmap', quickcave: 'Quicksand in a cave',
   gate: 'Entry gate', landing: 'Exit landing', poi: 'Overland place',
 };
 const GOAL = 10000;
 const TRACK_KEY = 'hagga-10k';
-const SWATCH: Record<string, string> = { mask_radiation: '#aac846', mask_crashzone: '#5ab4ff', mask_spicezone: '#e67828', mask_treasure: '#e8b034', 'dd/mask_pve': '#6ec896', mask_travel: '#9664dc', 'dd/mask_travel': '#9664dc', 'dd/mask_treasure': '#e8b034' };
-const ZONE_ON = new Set(['mask_travel', 'dd/mask_travel']);
+const SWATCH: Record<string, string> = { mask_radiation: '#aac846', mask_crashzone: '#5ab4ff', mask_spicezone: '#e67828', mask_flourzone: '#eeeae0', mask_treasure: '#e8b034', 'dd/mask_pve': '#6ec896', 'dd/mask_flourzone': '#eeeae0', 'dd/mask_treasure': '#e8b034' };
+const ZONE_ON = new Set(['haz:q', 'haz:d']);
 const ZONES: Record<string, Record<string, string>> = {
-  hagga: { mask_travel: 'Overland travel zone', mask_radiation: 'Radiation zone', mask_crashzone: 'Crash spawn area', mask_spicezone: 'Spice spawn area', mask_treasure: 'Treasure spawn area' },
-  dd: { 'dd/mask_travel': 'Overland travel zone', 'dd/mask_pve': 'Safe zone on the PvP map', 'dd/mask_treasure': 'Treasure spawn area' },
+  hagga: { 'haz:q': 'Quicksand', 'haz:d': 'Drumsand', mask_radiation: 'Radiation zone', mask_crashzone: 'Crash spawn area', mask_spicezone: 'Spice spawn area', mask_flourzone: 'Flour sand area', mask_treasure: 'Treasure spawn area' },
+  dd: { 'dd/mask_pve': 'Safe zone on the PvP map', 'dd/mask_flourzone': 'Flour sand area', 'dd/mask_treasure': 'Treasure spawn area' },
 };
+const KIND_WORD: Record<string, string> = { cave: 'cave', caves: 'cave', wreck: 'wreck', wrecks: 'wreck', shipwreck: 'wreck', shipwrecks: 'wreck', testing: 'ecolab', station: 'ecolab', stations: 'ecolab', lab: 'ecolab', ecolab: 'ecolab' };
+const KEYWORDS: Record<string, string> = { 'haz:q': 'hazard danger quick sand', 'haz:d': 'hazard danger drum sand worm', mask_flourzone: 'flour sand silicone', 'dd/mask_flourzone': 'flour sand silicone', mask_treasure: 'buried treasure', 'dd/mask_treasure': 'buried treasure' };
+const swatch = (id: string) => id.startsWith('haz:') ? `<span class="swatch ${id === 'haz:q' ? 'hq' : 'hd'}"></span>` : `<span class="swatch" style="--c:${SWATCH[id]}"></span>`;
+const QUICK = 'can be fatal', DRUM = 'attracts the worm';
+const FLOUR: [string, string][] = [['Find', 'a cloud of white dust over open sand'], ['Harvest', 'by hand or with a Static Compactor'], ['Use', 'refine into Silicone Blocks in a Chemical Refinery']];
 const FIND: [string, string] = ['Find', 'Handheld Scanner, then dig it up with a Static Compactor'];
 const ZONE_NOTES: Record<string, [string, string][]> = {
+  'haz:q': [['Danger', QUICK], ['Building', 'not possible on quicksand']],
+  'haz:d': [['Danger', DRUM]],
+  mask_flourzone: FLOUR,
+  'dd/mask_flourzone': FLOUR,
   mask_treasure: [['When', 'after a sandstorm passes; storms come every 45-60 min'], FIND, ['Loot', 'tier by area, from 1 in Hagga Basin South to 5 in Sheol'], ['Hotspots', 'weigh about twice the open sand around them']],
   'dd/mask_treasure': [['When', 'after a sandstorm passes; storms come every 55-65 min'], FIND, ['Loot', 'tier 6 in the PvP desert, tier 5 along the Shield Wall']],
 };
@@ -103,7 +113,8 @@ export class UI {
     if (!om && !hub) html += section('Zones', [
       this.row('data-grid="1"', '<span class="swatch grid"></span>', 'Grid', '', true),
       ...Object.entries(ZONES[dd ? 'dd' : 'hagga'])
-        .map(([id, name]) => this.row(`data-overlay="${id}"`, `<span class="swatch" style="--c:${SWATCH[id]}"></span>`, name, '', ZONE_ON.has(id))),
+        .filter(([id]) => !id.startsWith('haz:') || !!data.hazards)
+        .map(([id, name]) => this.row(`data-overlay="${id}"`, swatch(id), name, '', ZONE_ON.has(id))),
     ].join(''));
     const adv = [...byGroup.entries()].filter(([g]) => !GROUP_ORDER.includes(g)).map(([g, ls]) => section(g, layerRows(ls))).join('');
     html += `<details class="advanced"><summary>Advanced</summary>${adv}</details></div></aside>
@@ -349,15 +360,19 @@ export class UI {
     const em = q.match(/^e?\s*(\d{1,5})\s*(?:m)?\s*[,·\s]\s*s?\s*(\d{1,5})\s*(?:m)?$/i);
     if (em && +em[1] <= MAP_M && +em[2] <= MAP_M) out.push(btn(`data-go="${+em[1]},${+em[2]}"`, this.icon(this.data.icons.pin), `E ${em[1]} · S ${em[2]}`, gridded ? gridRef(+em[1], +em[2]) : 'Position'));
     const idx = this.data.index, toks = q.toUpperCase().match(/[A-I][1-9]/g);
-    if (idx && toks && !q.replace(/[a-i][1-9]|[\s,;]+/gi, '')) {
-      const want = [...new Set(toks)], kinds = ['ecolab', 'wreck', 'cave'];
+    const words = q.replace(/[a-i][1-9]/gi, ' ').split(/[\s,;]+/).filter(Boolean), only = words.map((w) => KIND_WORD[w]);
+    if (idx && toks && only.every(Boolean)) {
+      const want = [...new Set(toks)], kinds = only.length ? [...new Set(only)] : ['ecolab', 'wreck', 'cave'];
       const name: Record<string, string> = { ecolab: 'testing station', wreck: 'wreck', cave: 'cave' };
+      const hits: [string, string[]][] = [];
       for (const [n, t] of Object.entries(idx)) {
         const why = want.map((sct) => { const k = kinds.find((x) => t[x]?.includes(sct)); return k ? `${name[k]} ${sct}` : ''; });
-        if (why.every(Boolean)) {
-          const L = this.data.layers.find((l) => l.id === kinds.find((x) => why[0].startsWith(name[x])));
-          out.push(btn(`data-layout="${n}"`, this.icon(L?.icon ?? this.data.icons.pin), `Layout ${+n + 1} · ${why.join(', ')}`, ''));
-        }
+        if (why.every(Boolean)) hits.push([n, why]);
+      }
+      const every = hits.length > 1 && hits.length === Object.keys(idx).length;
+      for (const [n, why] of every ? [hits.find(([n]) => +n === this.data.layout) ?? hits[0]] : hits) {
+        const L = this.data.layers.find((l) => l.id === kinds.find((x) => why[0].startsWith(name[x])));
+        out.push(btn(`data-layout="${n}"`, this.icon(L?.icon ?? this.data.icons.pin), `${every ? 'Every layout' : `Layout ${+n + 1}`} · ${why.join(', ')}`, ''));
       }
     }
     for (const r of this.data.resources) {
@@ -368,6 +383,12 @@ export class UI {
       r.spots.forEach((s, i) => out.push(btn(`data-hit="res:${r.id}|${i}"`, this.icon(r.icon), s.near ? `Near ${s.near}` : gridRef(s.x, s.y), s.n ? `about ${Math.max(1, Math.round(s.n))} nodes` : s.region ?? gridRef(s.x, s.y))));
     }
     this.mine?.points.forEach((p, i) => { if ((p.name ?? '').toLowerCase().includes(q)) out.push(btn(`data-hit="mine|${i}"`, this.icon(this.mine!.icon), p.name!, this.ref(p.x, p.y))); });
+    const zw = this.data.world === 'dd' ? 'dd' : !this.data.world ? 'hagga' : '';
+    for (const [id, name] of Object.entries(ZONES[zw] ?? {})) {
+      if (id.startsWith('haz:') && !this.data.hazards) continue;
+      if (`${name} ${KEYWORDS[id] ?? ''}`.toLowerCase().includes(q)) out.push(btn(`data-zone="${id}"`, swatch(id), name, id.startsWith('haz:') ? 'Hazard' : 'Zone'));
+    }
+    for (const L of this.data.layers) if (L.points.length && L.name.toLowerCase().includes(q)) out.push(btn(`data-layer="${L.id}"`, this.icon(L.icon), L.name, `${L.points.length}`));
     const c = this.cat;
     if (c && q.length >= 3) {
       let shown = 0;
@@ -383,11 +404,6 @@ export class UI {
       for (const [e, j] of npcs.slice(0, 6)) out.push(btn(`data-npc="${j}"`, this.icon(e.i), this.npcTitle(e)[0], [this.place(e), this.sells.get(j) ?? e.r].join(' · ')));
     }
     const hub = !!c && (this.data.world === 'arrakeen' || this.data.world === 'harko');
-    for (const L of this.data.layers) if (L.points.length && L.name.toLowerCase().includes(q)) out.push(btn(`data-layer="${L.id}"`, this.icon(L.icon), L.name, `${L.points.length}`));
-    const zw = this.data.world === 'dd' ? 'dd' : !this.data.world ? 'hagga' : '';
-    for (const [id, name] of Object.entries(ZONES[zw] ?? {})) {
-      if (`${name} ${ZONE_NOTES[id] ? 'buried treasure' : ''}`.toLowerCase().includes(q)) out.push(btn(`data-zone="${id}"`, `<span class="swatch" style="--c:${SWATCH[id]}"></span>`, name, 'Zone'));
-    }
     for (const L of this.data.layers) {
       if (hub || (L.group !== 'Locations' && L.group !== 'Overland')) continue;
       L.points.forEach((p, i) => {
@@ -462,11 +478,14 @@ export class UI {
     const notes = ZONE_NOTES[id];
     if (!notes) return;
     const name = ZONES[this.data.world === 'dd' ? 'dd' : 'hagga'][id];
-    this.open(`<span class="swatch" style="--c:${SWATCH[id]}"></span>`, name, this.data.world === 'dd' ? 'Deep Desert' : 'Hagga Basin', notes.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`));
+    this.open(swatch(id), name, `${id.startsWith('haz:') ? 'Hazard' : 'Zone'} · ${this.data.world === 'dd' ? 'Deep Desert' : 'Hagga Basin'}`, notes.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`));
   }
 
   showPin(x: number, y: number, h: number, g = h) {
-    this.open(this.icon(this.data.icons.pin, 22), this.ref(x, y), 'Pinned spot', this.coords(x, y, h, g), '', this.data.world === 'om' ? '' : this.actions(-1, ''));
+    const lines = this.coords(x, y, h, g), m = hazardAt(this.data.hazards, x, y);
+    if (m & 1) lines.push(`<dt>Hazard</dt><dd>Quicksand · ${QUICK}</dd>`);
+    if (m & 2) lines.push(`<dt>Hazard</dt><dd>Drumsand · ${DRUM}</dd>`);
+    this.open(this.icon(this.data.icons.pin, 22), this.ref(x, y), 'Pinned spot', lines, '', this.data.world === 'om' ? '' : this.actions(-1, ''));
   }
 
   tip(t: { L: Layer; p: Point; x: number; y: number; r: number } | null) {
@@ -516,7 +535,7 @@ export class UI {
 
   placeGrid(toScreen: (x: number, y: number) => [number, number], on: boolean) {
     this.labels.forEach((el, i) => {
-      const n = Math.round(MAP_M / SECTOR_M), [sx, sy] = toScreen((i % n) * SECTOR_M, Math.floor(i / n) * SECTOR_M);
+      const n = Math.round(MAP_M / SECTOR_M), [sx, sy] = toScreen(...sectorCorner(i % n, Math.floor(i / n)));
       el.hidden = !on;
       if (on) el.style.transform = `translate(${Math.round(sx + 6)}px, ${Math.round(sy + 5)}px)`;
     });

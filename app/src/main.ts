@@ -74,8 +74,8 @@ async function loadHagga(id: WorldId): Promise<Loaded> {
     };
     nodes.set(rid, [pts(v.b64_fixed), pts(v.b64_shared, v.b64_chance ? fromB64(v.b64_chance) : undefined)]);
   }
-  for (const L of data.layers) for (const p of L.points) { p.g = terrain.at(p.x, p.y); if (L.ground) p.z = p.g; }
-  for (const r of data.resources) for (const p of r.spots) p.z = p.g = terrain.at(p.x, p.y);
+  for (const L of data.layers) for (const p of L.points) { p.g ??= terrain.at(p.x, p.y); if (L.ground) p.z = p.g; }
+  for (const r of data.resources) for (const p of r.spots) { p.g ??= terrain.at(p.x, p.y); p.z = p.g; }
   return { id, data, terrain, all: [...data.layers, ...resourceLayers(data, nodes)], src: fileTiles(data.tiles.ext) };
 }
 
@@ -105,8 +105,8 @@ async function loadDeep(id: WorldId): Promise<Loaded> {
     }
     if (fixed.length || shared.length) nodes.set(r.id, [fixed, shared]);
   }
-  for (const L of data.layers) for (const p of L.points) { p.g = terrain.at(p.x, p.y); if (L.ground) p.z = p.g; }
-  for (const r of data.resources) for (const p of r.spots) p.z = p.g = terrain.at(p.x, p.y);
+  for (const L of data.layers) for (const p of L.points) { p.g ??= terrain.at(p.x, p.y); if (L.ground) p.z = p.g; }
+  for (const r of data.resources) for (const p of r.spots) { p.g ??= terrain.at(p.x, p.y); p.z = p.g; }
   return { id, data, terrain, all: [...data.layers, ...resourceLayers(data, nodes)], src: bundleTiles(data.tiles.bundle!) };
 }
 
@@ -175,6 +175,7 @@ function mount(gl: WebGL2RenderingContext, canvas: HTMLCanvasElement, L: Loaded,
   const map = new Map2D(gl, data, all, markers, src, redraw);
   const v3 = new View3D(gl, data, terrain, all, markers, src, redraw);
   v3.overlays = map.overlays;
+  v3.haz = map.haz;
   v3.overlayTex = (name) => map.overlay(name);
   for (const s of seeds) { map.seed(s.z, s.x, s.y, s.img); s.img.close(); }
   if (import.meta.env.DEV) (window as unknown as Record<string, unknown>).__map = { map, v3, gl, data };
@@ -227,7 +228,13 @@ function mount(gl: WebGL2RenderingContext, canvas: HTMLCanvasElement, L: Loaded,
 
   const hooks: UIHooks = {
     toggleLayer: (id, on) => { on ? visible.add(id) : visible.delete(id); redraw(); },
-    toggleOverlay: (name, on, alpha) => { on ? map.overlays.set(name, alpha) : map.overlays.delete(name); redraw(); },
+    toggleOverlay: (name, on, alpha) => {
+      if (name === 'haz:q') map.haz.q = on;
+      else if (name === 'haz:d') map.haz.d = on;
+      else if (on) map.overlays.set(name, alpha);
+      else map.overlays.delete(name);
+      redraw();
+    },
     toggleGrid: (on) => { map.grid = on; redraw(); },
     select, pin, clear,
     saveMark: (name, i) => {

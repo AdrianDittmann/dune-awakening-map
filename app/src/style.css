@@ -150,6 +150,8 @@ section h2, .advanced summary {
   border: 1.5px solid var(--dim);
   background: linear-gradient(var(--dim), var(--dim)) center / 1.5px 100% no-repeat, linear-gradient(var(--dim), var(--dim)) center / 100% 1.5px no-repeat;
 }
+.swatch.hq { background: repeating-linear-gradient(-45deg, #e65f70 0 1.6px, rgba(184, 43, 59, 0.35) 1.6px 3.6px); box-shadow: 0 0 0 1.5px #b3263a; }
+.swatch.hd { background: radial-gradient(circle, #fcd6cc 0 0.9px, transparent 1.1px) 0 0 / 3.4px 3.4px, rgba(199, 61, 61, 0.55); box-shadow: 0 0 0 1.5px #a82724; }
 .row input:not(:checked) ~ .swatch { opacity: 0.4; }
 
 .gridlabels, .maplabels { position: fixed; inset: 0; pointer-events: none; overflow: hidden; }

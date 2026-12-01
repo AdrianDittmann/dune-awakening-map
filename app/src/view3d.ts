@@ -1,51 +1,82 @@
-import { program, loadImage, bundleTiles, type TileSource } from './gl';
+import { program, loadImage, bundleTiles, texture, type TileSource } from './gl';
 import { blob } from './data';
 import { MAP_M, Terrain } from './coords';
 import type { Layer, MapData, Pick } from './types';
 import type { Markers } from './markers';
 import { Geo } from './geo';
+import { HAZ_GLSL, Lines, type HazOn } from './hazard';
+import { Lod, mesh, tiles, INST_W, TILE } from './lod';
 
 const TERRAIN_VS = `#version 300 es
-uniform sampler2D u_h;
+uniform highp sampler2D u_h;
+uniform highp usampler2D u_inst;
 uniform mat4 u_vp;
-uniform float u_n;
 uniform float u_size;
+uniform vec3 u_eye;
+uniform vec2 u_hg;
+uniform ivec4 u_lod;
+uniform ivec2 u_at;
+uniform float u_lam;
 out vec2 v_uv;
 out vec3 v_nrm;
 out vec3 v_w;
+int last;
+float node(ivec2 q) { return texelFetch(u_h, clamp(q, ivec2(0), ivec2(last)), 0).r; }
+vec2 slope(ivec2 q) {
+  ivec2 a = max(q - 1, ivec2(0)), b = min(q + 1, ivec2(last));
+  return vec2(node(ivec2(b.x, q.y)) - node(ivec2(a.x, q.y)), node(ivec2(q.x, b.y)) - node(ivec2(q.x, a.y))) / (vec2(b - a) * u_hg.x);
+}
 void main() {
-  float n = u_n;
-  int id = gl_VertexID;
-  vec2 g = vec2(float(id % int(n)), float(id / int(n))) / (n - 1.0);
-  vec2 texel = 1.0 / vec2(textureSize(u_h, 0));
-  float h = texture(u_h, g).r;
-  float hx = texture(u_h, g + vec2(texel.x, 0.0)).r - texture(u_h, g - vec2(texel.x, 0.0)).r;
-  float hy = texture(u_h, g + vec2(0.0, texel.y)).r - texture(u_h, g - vec2(0.0, texel.y)).r;
-  float span = 2.0 * u_size * texel.x;
-  v_nrm = normalize(vec3(-hx / span, 1.0, -hy / span));
-  v_uv = g;
-  v_w = vec3(g.x * u_size, h, g.y * u_size);
-  gl_Position = u_vp * vec4(v_w, 1.0);
+  last = int(u_hg.y) - 1;
+  int k = u_at.x + gl_InstanceID, side = u_lod.x, s = u_lod.y, lv = u_lod.z, mask = u_lod.w;
+  ivec2 l = ivec2(gl_VertexID % side, gl_VertexID / side);
+  ivec2 p = min(ivec2(texelFetch(u_inst, ivec2(k & ${INST_W - 1}, k >> ${Math.log2(INST_W)}), 0).xy) + l * s, ivec2(last));
+  float h = node(p);
+  vec2 g = slope(p);
+  vec3 w = vec3(float(p.x) * u_hg.x, h, float(p.y) * u_hg.x);
+  bool e = (l.x == 0 && (mask & 1) != 0) || (l.x == side - 1 && (mask & 2) != 0) || (l.y == 0 && (mask & 4) != 0) || (l.y == side - 1 && (mask & 8) != 0);
+  int m = e ? 2 * s : s;
+  if (e) lv++;
+  ivec2 o = ivec2(notEqual(p & m, ivec2(0)));
+  if (lv < u_at.y && o.x + o.y > 0) {
+    float t = clamp(2.0 * (log2(max(distance(w, u_eye) * u_lam, 1e-6)) - float(lv)) + 1.0, 0.0, 1.0);
+    if (t > 0.0) {
+      ivec2 d = o.x == 1 ? ivec2(m, -m * o.y) : ivec2(0, m);
+      w.y = mix(h, 0.5 * (node(p + d) + node(p - d)), t);
+      g = mix(g, 0.5 * (slope(p + d) + slope(p - d)), t);
+    }
+  }
+  v_nrm = normalize(vec3(-g.x, 1.0, -g.y));
+  v_uv = w.xz / u_size;
+  v_w = w;
+  gl_Position = u_vp * vec4(w, 1.0);
 }`;
 
 const TERRAIN_FS = `#version 300 es
 precision highp float;
+${HAZ_GLSL}
 uniform sampler2D u_tex;
 uniform sampler2D u_hole;
 uniform sampler2D u_ov;
 uniform vec3 u_eye;
 uniform float u_size;
+uniform vec2 u_hf;
 in vec2 v_uv;
 in vec3 v_nrm;
 in vec3 v_w;
 out vec4 o;
 void main() {
-  if (texture(u_hole, v_uv).r > 0.5) discard;
+  vec2 hs = vec2(textureSize(u_hole, 0));
+  if (hs.x > 1.0 && texture(u_hole, ((v_w.xz - u_hf.x) * (hs - 1.0) / u_hf.y + 0.5) / hs).r > 0.5) discard;
   vec3 base = texture(u_tex, v_uv).rgb;
   float l = max(dot(normalize(v_nrm), vec3(0.5726, 0.3879, 0.5726)), 0.0);
   vec3 c = base * (0.84 + 0.26 * l);
   vec4 ov = texture(u_ov, v_uv);
   c = c * (1.0 - ov.a) + ov.rgb;
+  if (u_hazOn.x + u_hazOn.y > 0.5) {
+    vec4 hz = hazard(v_w.xz, v_uv, max(length(dFdx(v_w.xz)), length(dFdy(v_w.xz))));
+    c = c * (1.0 - hz.a) + hz.rgb;
+  }
   float f = 1.0 - exp(-distance(v_w, u_eye) / (u_size * 1.1));
   o = vec4(mix(c, vec3(0.80, 0.70, 0.58), f * 0.55), 1.0);
 }`;
@@ -110,6 +141,9 @@ export class View3D {
   pin: { x: number; y: number; z?: number } | null = null;
   overlays?: Map<string, number>;
   overlayTex?: (name: string) => WebGLTexture | undefined;
+  haz: HazOn = { q: true, d: true };
+  private hazTex: WebGLTexture | null = null;
+  private lines: Lines | null = null;
   private ovProg!: WebGLProgram;
   private ovTex!: WebGLTexture;
   private ovFbo!: WebGLFramebuffer;
@@ -119,45 +153,48 @@ export class View3D {
   private hTex!: WebGLTexture;
   private drape!: WebGLTexture;
   private holeTex!: WebGLTexture;
-  private idx!: WebGLBuffer;
-  private nIdx = 0;
+  private idx: WebGLBuffer | null = null;
+  private instTex: WebGLTexture | null = null;
+  private lod: Lod | null = null;
   private emptyVao!: WebGLVertexArrayObject;
   private inited = false;
   private order: Layer[];
   private pending = 0;
   private eye = [0, 0, 0];
   readonly geo: Geo;
-  private grid: number;
   private disposed = false;
 
   constructor(private gl: WebGL2RenderingContext, private data: MapData, private terrain: Terrain, private all: Layer[], private markers: Markers, private src: TileSource, private redraw: () => void) {
-    this.grid = data.world === 'dd' ? 1017 : 509;
     this.geo = new Geo(gl);
     this.order = [...all].sort((a, b) => a.size - b.size);
   }
 
+  get drawn() { return { verts: this.lod?.verts ?? 0, tris: this.lod?.tris ?? 0, draws: this.lod?.batches.length ?? 0 }; }
+
   private init() {
-    const gl = this.gl, GRID = this.grid, terrain = this.terrain;
+    const gl = this.gl, terrain = this.terrain;
     this.tProg = program(gl, TERRAIN_VS, TERRAIN_FS);
     this.hTex = gl.createTexture()!;
     gl.bindTexture(gl.TEXTURE_2D, this.hTex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R16F, terrain.n, terrain.n, 0, gl.RED, gl.FLOAT, terrain.h);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R32F, terrain.n, terrain.n, 0, gl.RED, gl.FLOAT, terrain.h);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    const ind = new Uint32Array((GRID - 1) * (GRID - 1) * 6);
-    let k = 0;
-    for (let r = 0; r < GRID - 1; r++) for (let c = 0; c < GRID - 1; c++) {
-      const a = r * GRID + c, b = a + 1, d = a + GRID, e = d + 1;
-      ind[k++] = a; ind[k++] = d; ind[k++] = b; ind[k++] = b; ind[k++] = d; ind[k++] = e;
-    }
-    this.nIdx = k;
     this.emptyVao = gl.createVertexArray()!;
     gl.bindVertexArray(this.emptyVao);
-    this.idx = gl.createBuffer()!;
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.idx);
-    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, ind, gl.STATIC_DRAW);
+    if (!this.data.terrain.none) {
+      const T = tiles(terrain.h, terrain.n), M = mesh(T.top);
+      this.lod = new Lod(T, terrain.step, M);
+      this.idx = gl.createBuffer()!;
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.idx);
+      gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, M.idx, gl.STATIC_DRAW);
+      this.instTex = gl.createTexture()!;
+      gl.bindTexture(gl.TEXTURE_2D, this.instTex);
+      gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RG16UI, INST_W, this.lod.inst.length / (2 * INST_W));
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    }
     this.holeTex = gl.createTexture()!;
     gl.bindTexture(gl.TEXTURE_2D, this.holeTex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 1, 1, 0, gl.RED, gl.UNSIGNED_BYTE, new Uint8Array(1));
@@ -174,6 +211,7 @@ export class View3D {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     this.ovProg = program(gl, OV_VS, OV_FS);
+    if (this.data.exits?.length) this.lines = new Lines(gl, this.data.exits.map((e) => e.path));
     this.ovTex = gl.createTexture()!;
     gl.bindTexture(gl.TEXTURE_2D, this.ovTex);
     gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, OV_SIZE, OV_SIZE);
@@ -224,6 +262,12 @@ export class View3D {
     const geo = this.data.geo ? `./${this.data.geo}` : this.data.terrain.none ? '' : dd ? './data/geo/dd.json' : './data/geo/hagga.json';
     if (geo) this.geo.load(geo, this.redraw, { layout: +n2, masks: !this.data.world, clip: this.data.terrain.none ? [0, 0, MAP_M, MAP_M] : undefined });
     if (this.data.terrain.none) return;
+    const hz = this.data.hazards;
+    if (hz) loadImage(`./${hz.tex}`).then((img) => {
+      if (this.disposed) return;
+      this.hazTex = texture(this.gl, img, false);
+      this.redraw();
+    }, () => {});
     const holes = this.data.terrain.holes;
     if (holes) loadImage('./' + holes).then((img) => {
       if (this.disposed) return;
@@ -253,13 +297,16 @@ export class View3D {
     const gl = this.gl;
     this.disposed = true;
     this.geo.dispose();
+    this.lines?.dispose();
     if (!this.inited) return;
     gl.deleteTexture(this.hTex);
     gl.deleteTexture(this.drape);
     gl.deleteTexture(this.holeTex);
     gl.deleteTexture(this.ovTex);
+    if (this.hazTex) gl.deleteTexture(this.hazTex);
     gl.deleteFramebuffer(this.ovFbo);
-    gl.deleteBuffer(this.idx);
+    if (this.idx) gl.deleteBuffer(this.idx);
+    if (this.instTex) gl.deleteTexture(this.instTex);
     gl.deleteVertexArray(this.emptyVao);
   }
 
@@ -276,14 +323,35 @@ export class View3D {
   }
 
   pan(dx: number, dy: number) {
-    const s = (this.dist / this.h) * 0.9;
+    if (!Number.isFinite(this.tz)) this.tz = this.terrain.at(this.tx, this.ty);
+    const s = (Math.max(this.dist, 150) / this.h) * 0.9;
     const c = Math.cos(this.yaw), si = Math.sin(this.yaw);
-    this.tz = NaN;
     this.tx = Math.min(Math.max(this.tx - (dx * c + dy * si) * s, 0), MAP_M);
     this.ty = Math.min(Math.max(this.ty + (dx * si - dy * c) * s, 0), MAP_M);
+    this.settle();
   }
 
-  zoom(f: number) { this.dist = Math.min(Math.max(this.dist * f, 150), MAP_M * 1.72); }
+  private settle() {
+    const at = (x: number, y: number) => this.terrain.at(Math.min(Math.max(x, 0), MAP_M), Math.min(Math.max(y, 0), MAP_M));
+    const cp = Math.cos(this.pitch), d = [cp * Math.sin(this.yaw), Math.sin(this.pitch), cp * Math.cos(this.yaw)];
+    const e = [this.tx + this.dist * d[0], this.tz + this.dist * d[1], this.ty + this.dist * d[2]];
+    const floor = at(e[0], e[2]) + Math.max(15, this.dist * 0.04);
+    if (e[1] < floor) { this.tz += floor - e[1]; e[1] = floor; }
+    const step = Math.max(4, this.dist / 256), far = Math.min(this.dist * 3, MAP_M * 1.72);
+    const below = (t: number) => {
+      const x = e[0] - d[0] * t, y = e[2] - d[2] * t;
+      return x >= 0 && y >= 0 && x <= MAP_M && y <= MAP_M && e[1] - d[1] * t <= this.terrain.at(x, y);
+    };
+    for (let t = step, prev = 0; t <= far; prev = t, t += step) {
+      if (!below(t)) continue;
+      let lo = prev, hi = t;
+      for (let k = 0; k < 14; k++) { const m = (lo + hi) / 2; if (below(m)) hi = m; else lo = m; }
+      this.tx = e[0] - d[0] * hi; this.tz = e[1] - d[1] * hi; this.ty = e[2] - d[2] * hi; this.dist = hi;
+      return;
+    }
+  }
+
+  zoom(f: number) { this.dist = Math.min(Math.max(this.dist * f, Math.min(150, this.dist)), MAP_M * 1.72); }
 
   private matrix(): M4 {
     const th = Number.isFinite(this.tz) ? this.tz : this.terrain.at(this.tx, this.ty);
@@ -335,8 +403,9 @@ export class View3D {
     gl.disable(gl.BLEND);
     gl.useProgram(this.tProg);
     gl.uniformMatrix4fv(gl.getUniformLocation(this.tProg, 'u_vp'), false, this.vp);
-    gl.uniform1f(gl.getUniformLocation(this.tProg, 'u_n'), this.grid);
     gl.uniform1f(gl.getUniformLocation(this.tProg, 'u_size'), MAP_M);
+    gl.uniform2f(gl.getUniformLocation(this.tProg, 'u_hg'), this.terrain.step, this.terrain.n);
+    gl.uniform2f(gl.getUniformLocation(this.tProg, 'u_hf'), this.data.terrain.holes_x0 ?? 0, (this.terrain.n - 1) * this.terrain.step);
     gl.uniform3fv(gl.getUniformLocation(this.tProg, 'u_eye'), this.eye);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.hTex);
@@ -350,11 +419,39 @@ export class View3D {
     gl.activeTexture(gl.TEXTURE5);
     gl.bindTexture(gl.TEXTURE_2D, this.ovTex);
     gl.uniform1i(gl.getUniformLocation(this.tProg, 'u_ov'), 5);
+    gl.activeTexture(gl.TEXTURE6);
+    gl.bindTexture(gl.TEXTURE_2D, this.hazTex ?? this.holeTex);
+    gl.uniform1i(gl.getUniformLocation(this.tProg, 'u_haz'), 6);
+    const hzOn = !!this.hazTex && !!this.data.hazards;
+    gl.uniform2f(gl.getUniformLocation(this.tProg, 'u_hazOn'), hzOn && this.haz.q ? 1 : 0, hzOn && this.haz.d ? 1 : 0);
+    gl.uniform1f(gl.getUniformLocation(this.tProg, 'u_hazRange'), this.data.hazards?.range ?? 32);
+    gl.uniform1f(gl.getUniformLocation(this.tProg, 'u_dpr'), this.dpr);
     gl.bindVertexArray(this.emptyVao);
-    if (!this.data.terrain.none) gl.drawElements(gl.TRIANGLES, this.nIdx, gl.UNSIGNED_INT, 0);
+    const lod = this.lod;
+    if (lod && !this.data.terrain.none) {
+      const W = this.w * this.dpr, H = this.h * this.dpr, f = H / (2 * Math.tan(0.375)), q = (this.terrain.n > 2048 ? 1.5 : 1) * Math.max(1, Math.sqrt((W * H) / 3e6));
+      const c = lod.select(this.eye, this.vp, f, q), M = lod.M;
+      gl.activeTexture(gl.TEXTURE7);
+      gl.bindTexture(gl.TEXTURE_2D, this.instTex);
+      if (c) gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, INST_W, Math.ceil(c / INST_W), gl.RG_INTEGER, gl.UNSIGNED_SHORT, lod.inst);
+      gl.uniform1i(gl.getUniformLocation(this.tProg, 'u_inst'), 7);
+      gl.uniform1f(gl.getUniformLocation(this.tProg, 'u_lam'), q / (this.terrain.step * f));
+      const uLod = gl.getUniformLocation(this.tProg, 'u_lod'), uAt = gl.getUniformLocation(this.tProg, 'u_at');
+      for (const b of lod.batches) {
+        const g = b.lv * 16 + b.mask;
+        gl.uniform4i(uLod, (TILE >> b.lv) + 1, 1 << b.lv, b.lv, b.mask);
+        gl.uniform2i(uAt, b.start, lod.T.top);
+        gl.drawElementsInstanced(gl.TRIANGLES, M.len[g], gl.UNSIGNED_SHORT, M.at[g] * 2, b.count);
+      }
+    }
     gl.activeTexture(gl.TEXTURE0);
     this.geo.update(this.tx, this.ty, this.dist);
     this.geo.draw(this.vp, this.eye, this.h / (2 * Math.tan(0.375)), MAP_M, this.dist);
+    if (this.lines && this.layers.has('exit') && !this.data.terrain.none) {
+      gl.enable(gl.DEPTH_TEST);
+      gl.disable(gl.BLEND);
+      this.lines.draw3d(this.vp, this.w, this.h, this.dpr, Math.max(5, this.dist * 0.02), (x, y) => this.terrain.at(x, y));
+    }
     gl.disable(gl.DEPTH_TEST);
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);

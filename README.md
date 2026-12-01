@@ -2,7 +2,7 @@
 
 Interactive map of Dune: Awakening built from the game files, covering the Hagga Basin, all twelve Deep Desert layouts, the Overland, Arrakeen and Harko Village.
 
-Places carry the game's own icons and names. Resource spots show what can spawn there and how likely it is, Titanium and Stravidium included. Crashed ships, spice fields and buried treasure show where they spawn and their rules. The Hagga Basin, the Deep Desert, Arrakeen and Harko Village have a 3D view at true scale with the game's rocks, buildings and wrecks. Search finds places, resources, grid references, items and the vendors who sell them. Positions can be entered as east, south and height, spots saved as named markers, and a tracker counts the 10,000 of each resource for the harvesting achievement.
+Places carry the game's own icons and names. Resource spots show what can spawn there and how likely it is, Titanium and Stravidium included. Crashed ships, spice and flour sand fields, and buried treasure show where they spawn and their rules. Quicksand and drumsand are shown at their exact size and place, and exits to the Overland are marked where they can be reached without a long climb. The Hagga Basin, the Deep Desert, Arrakeen and Harko Village have a 3D view at true scale with the game's rocks, buildings and wrecks. Search finds places, resources, grid references, items and the vendors who sell them. Positions can be entered as east, south and height, spots saved as named markers, and a tracker counts the 10,000 of each resource for the harvesting achievement.
 
 ![The Hagga Basin in 3D, showing each layer in turn](docs/tour.avif)
 

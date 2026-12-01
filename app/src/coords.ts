@@ -1,12 +1,23 @@
 import { binary, fromB64, json } from './data';
 
-export interface Geo { size: number; n: number; letters: string; lettersAreRows: boolean }
+export interface Geo { size: number; n: number; letters: string; lettersAreRows: boolean; nodes?: number[] }
+
+const DD_NODES = [
+  -464, -472.5, 2209.8, -474.1, 4982.2, -456.5, 7629.5, -437.4, 10389.3, -420.8, 13007.5, -438.8, 15738.2, -469.6, 18454.6, -471.2, 21076.2, -441.2, 23813.3, -438,
+  -457, 2195.1, 2211.3, 2220.5, 4983.3, 2228.6, 7626.4, 2227, 10387.8, 2238.7, 13001.9, 2249.9, 15742.9, 2267.4, 18461.4, 2273.2, 21076.5, 2275.9, 23788.3, 2280.6,
+  -417.8, 4920.8, 2210.6, 4926.5, 4982.7, 4937.7, 7622.5, 4934.2, 10385.3, 4928.7, 13002.7, 4948.5, 15743.8, 4964.3, 18460.4, 4968, 21078.4, 4967, 23799.7, 4972.8,
+  -391.1, 7615.4, 2210.4, 7620.2, 4983.9, 7620.2, 7619.7, 7622.4, 10380.5, 7632.4, 12999.1, 7635, 15747.5, 7635.3, 18460.6, 7635.2, 21078.4, 7641.6, 23790.4, 7644.2,
+  -401.3, 10278.1, 2216.1, 10278.5, 4988.1, 10279.5, 7617, 10282.1, 10376.9, 10307.8, 13015.5, 10308.2, 15747.4, 10337.4, 18447.1, 10340.2, 21086.9, 10343.9, 23799.3, 10343.7,
+  -423.9, 12993.7, 2217.1, 12994.7, 4981.1, 12995.8, 7623.7, 12995.8, 10347.6, 13016.3, 13022.5, 13047.3, 15746.7, 13093.9, 18432.8, 13095.3, 21065.6, 13095.7, 23824.8, 13097.2,
+  -433.1, 15735.8, 2220.7, 15745.8, 4973.7, 15742.8, 7616.2, 15748, 10358.9, 15746, 13002.1, 15739.4, 15746, 15746.7, 18436.3, 15738.3, 21064, 15739.3, 23822.6, 15742.4,
+  -433.7, 18456, 2208.7, 18458, 4958.6, 18462.8, 7616.1, 18468.3, 10360.2, 18467.6, 13006.9, 18470.7, 15746.4, 18474.9, 18445, 18477.8, 21066.2, 18478.2, 23823, 18478.2,
+  -439.3, 21108.9, 2204.2, 21114.3, 4949.9, 21114.5, 7625.7, 21114.8, 10349.4, 21115.5, 12997.1, 21116.7, 15735.3, 21116.9, 18449.9, 21119, 21072, 21116.8, 23793, 21115.6,
+  -438.7, 23776.6, 2206.7, 23778.9, 4945.9, 23775.5, 7625.7, 23768.3, 10367, 23772.7, 12995.2, 23773, 15718.4, 23764.4, 18457.4, 23761.9, 21072.8, 23752.4, 23805.3, 23758.7,
+];
 
 export const HAGGA: Geo = { size: 8128, n: 8, letters: 'ABCDEFGH', lettersAreRows: false };
-export const DEEP: Geo = { size: 24384, n: 9, letters: 'ABCDEFGHI', lettersAreRows: true };
+export const DEEP: Geo = { size: 24384, n: 9, letters: 'ABCDEFGHI', lettersAreRows: true, nodes: DD_NODES };
 export const OVERLAND: Geo = { size: 3000, n: 1, letters: 'A', lettersAreRows: false };
-
-const RAMP_M = 500;
 
 export let MAP_M = HAGGA.size;
 export let SECTOR_M = HAGGA.size / HAGGA.n;
@@ -18,13 +29,87 @@ export function sectorName(col: number, row: number, g: Geo = G): string {
   return g.lettersAreRows ? `${g.letters[g.n - 1 - row]}${col + 1}` : `${g.letters[col]}${row + 1}`;
 }
 
+function node(g: Geo, i: number, j: number): [number, number] {
+  if (!g.nodes) return [i * (g.size / g.n), j * (g.size / g.n)];
+  const k = (j * (g.n + 1) + i) * 2;
+  return [g.nodes[k], g.nodes[k + 1]];
+}
+
+function quad(g: Geo, c: number, r: number): number[] {
+  return [...node(g, c, r), ...node(g, c + 1, r), ...node(g, c + 1, r + 1), ...node(g, c, r + 1)];
+}
+
+function bilinear(q: number[], u: number, v: number): [number, number] {
+  const [ax, ay, bx, by, cx, cy, dx, dy] = q;
+  return [(1 - u) * (1 - v) * ax + u * (1 - v) * bx + u * v * cx + (1 - u) * v * dx, (1 - u) * (1 - v) * ay + u * (1 - v) * by + u * v * cy + (1 - u) * v * dy];
+}
+
+function quadUV(q: number[], x: number, y: number): [number, number] {
+  const [ax, ay, bx, by, cx, cy, dx, dy] = q;
+  let u = 0.5, v = 0.5;
+  for (let k = 0; k < 8; k++) {
+    const [px, py] = bilinear(q, u, v), ex = px - x, ey = py - y;
+    const xu = (1 - v) * (bx - ax) + v * (cx - dx), yu = (1 - v) * (by - ay) + v * (cy - dy);
+    const xv = (1 - u) * (dx - ax) + u * (cx - bx), yv = (1 - u) * (dy - ay) + u * (cy - by);
+    const det = xu * yv - xv * yu;
+    u -= (ex * yv - ey * xv) / det;
+    v -= (ey * xu - ex * yu) / det;
+  }
+  return [u, v];
+}
+
+function locate(x: number, y: number, g: Geo): [number, number, number, number] {
+  const n = g.n;
+  if (!g.nodes) {
+    const S = g.size / n, c = Math.min(Math.max(Math.floor(x / S), 0), n - 1), r = Math.min(Math.max(Math.floor(y / S), 0), n - 1);
+    return [c, r, (x - c * S) / S, (y - r * S) / S];
+  }
+  let c0 = 0, r0 = 0;
+  for (let i = 1; i < n; i++) if (x >= (node(g, i, 0)[0] + node(g, i, n)[0]) / 2) c0++;
+  for (let j = 1; j < n; j++) if (y >= (node(g, 0, j)[1] + node(g, n, j)[1]) / 2) r0++;
+  let best: number[] | null = null;
+  for (let r = Math.max(r0 - 1, 0); r <= Math.min(r0 + 1, n - 1); r++) for (let c = Math.max(c0 - 1, 0); c <= Math.min(c0 + 1, n - 1); c++) {
+    const [u, v] = quadUV(quad(g, c, r), x, y);
+    if (u >= 0 && u < 1 && v >= 0 && v < 1) return [c, r, u, v];
+    const d = Math.max(-u, u - 1, -v, v - 1);
+    if (!best || d < best[0]) best = [d, c, r, u, v];
+  }
+  const [, c, r, u, v] = best!;
+  return [c, r, Math.min(Math.max(u, 0), 0.9999), Math.min(Math.max(v, 0), 0.9999)];
+}
+
 export function gridRef(x: number, y: number, g: Geo = G): string {
-  const S = g.size / g.n;
-  const cx = Math.min(Math.max(Math.floor(x / S), 0), g.n - 1);
-  const cy = Math.min(Math.max(Math.floor(y / S), 0), g.n - 1);
-  const sx = Math.min(99, Math.floor(((x - cx * S) / S) * 100));
-  const sy = Math.min(99, Math.floor(((y - cy * S) / S) * 100));
-  return `${sectorName(cx, cy, g)} ${String(sx).padStart(2, '0')} ${String(sy).padStart(2, '0')}`;
+  const [c, r, u, v] = locate(x, y, g);
+  const sx = Math.min(99, Math.floor(u * 100)), sy = Math.min(99, Math.floor(v * 100));
+  return `${sectorName(c, r, g)} ${String(sx).padStart(2, '0')} ${String(sy).padStart(2, '0')}`;
+}
+
+export function sectorCorner(c: number, r: number, g: Geo = G): [number, number] {
+  const [x, y] = node(g, c, r);
+  return [Math.min(Math.max(x, 0), g.size), Math.min(Math.max(y, 0), g.size)];
+}
+
+function clip(q: number[], M: number): number[] {
+  const [x0, y0, x1, y1] = q, dx = x1 - x0, dy = y1 - y0;
+  let t0 = 0, t1 = 1;
+  for (const [p, d] of [[-dx, x0], [dx, M - x0], [-dy, y0], [dy, M - y0]]) {
+    if (p === 0) { if (d < 0) return []; continue; }
+    const t = d / p;
+    if (p < 0) { if (t > t1) return []; t0 = Math.max(t0, t); } else { if (t < t0) return []; t1 = Math.min(t1, t); }
+  }
+  return [x0 + t0 * dx, y0 + t0 * dy, x0 + t1 * dx, y0 + t1 * dy];
+}
+
+export function gridLines(g: Geo = G): number[] {
+  const out: number[] = [], n = g.n, M = g.size;
+  if (!g.nodes) {
+    for (let k = 0; k <= n; k++) { const v = k * (M / n); out.push(v, 0, v, M, 0, v, M, v); }
+    return out;
+  }
+  out.push(0, 0, M, 0, M, 0, M, M, M, M, 0, M, 0, M, 0, 0);
+  for (let i = 0; i <= n; i++) for (let j = 0; j < n; j++) out.push(...clip([...node(g, i, j), ...node(g, i, j + 1)], M));
+  for (let j = 0; j <= n; j++) for (let i = 0; i < n; i++) out.push(...clip([...node(g, i, j), ...node(g, i + 1, j)], M));
+  return out;
 }
 
 export function parseGrid(q: string): [number, number] | null {
@@ -34,7 +119,7 @@ export function parseGrid(q: string): [number, number] | null {
   const sx = m[3] ? +m[3] + 0.5 : 50, sy = m[4] ? +m[4] + 0.5 : 50;
   const a = L.indexOf(m[1]), b = +m[2] - 1;
   const col = G.lettersAreRows ? b : a, row = G.lettersAreRows ? G.n - 1 - a : b;
-  return [(col + sx / 100) * SECTOR_M, (row + sy / 100) * SECTOR_M];
+  return G.nodes ? bilinear(quad(G, col, row), sx / 100, sy / 100) : [(col + sx / 100) * SECTOR_M, (row + sy / 100) * SECTOR_M];
 }
 
 interface Patch { x0: number; y0: number; nx: number; ny: number; o: number; b: number }
@@ -54,15 +139,15 @@ function land(url: string): Promise<Land> {
   return p;
 }
 
-interface Library { names: string[]; n: number; step: number; raw: Uint16Array }
+interface Library { names: string[]; n: number; step: number; phase: number; raw: Uint16Array }
 const libraries = new Map<string, Promise<Library>>();
 
 function library(url: string): Promise<Library> {
   let p = libraries.get(url);
   if (!p) {
-    p = json<{ names: string[]; n: number; step: number; b64: string }>(url).then((t) => {
+    p = json<{ names: string[]; n: number; step: number; phase?: number; b64: string }>(url).then((t) => {
       const b = fromB64(t.b64);
-      return { names: t.names, n: t.n, step: t.step, raw: new Uint16Array(b.buffer, b.byteOffset, b.byteLength / 2) };
+      return { names: t.names, n: t.n, step: t.step, phase: t.phase ?? 0, raw: new Uint16Array(b.buffer, b.byteOffset, b.byteLength / 2) };
     });
     libraries.set(url, p);
     p.catch(() => libraries.delete(url));
@@ -82,16 +167,8 @@ export class Terrain {
   }
 
   static async compose(url: string, grid: number[], off: number[], tiles: number, landUrl?: string, places?: number[][], origin = 0, size = 0, fix?: { idx: string; val: string }): Promise<Terrain> {
-    const [t, L] = await Promise.all([library(url), landUrl && places ? land(landUrl) : Promise.resolve(null)]), raw = t.raw;
-    const m = t.n - 1, n = tiles * m + 1, h = new Float32Array(n * n), per = t.n * t.n;
-    const at = (p: number, r: number, c: number) => (raw[p * per + r * t.n + c] - 32768) / 128;
-    for (const raised of [false, true]) for (let ty = 0; ty < tiles; ty++) for (let tx = 0; tx < tiles; tx++) {
-      const k = ty * tiles + tx;
-      if (off[k] > 0 !== raised) continue;
-      for (let r = 0; r < t.n; r++) for (let c = 0; c < t.n; c++) h[(ty * m + r) * n + tx * m + c] = at(grid[k], r, c) + off[k];
-    }
-    Terrain.shieldRamp(h, n, m, tiles, off, t.step, at, Array.from({ length: 16 }, (_, i) => t.names.indexOf(`SoS_Arrakis_DunesLow04_x${i % 4}_y${i >> 2}`)));
-    const k = size || n, g = origin || k !== n ? Terrain.shift(h, n, k, -origin / t.step) : h;
+    const [t, L] = await Promise.all([library(url), landUrl && places ? land(landUrl) : Promise.resolve(null)]);
+    const k = size || tiles * t.n, g = Terrain.base(t.raw, t.n, tiles, k, Math.round((-origin - t.phase) / t.step), grid, off);
     if (L && places) {
       if (L.fixed) Terrain.patch(g, k, t.step, L, L.fixed, 0, 0, 0, 0);
       for (const [s, x, y, z, yaw] of places) { const P = L.sets[s]; if (P) Terrain.patch(g, k, t.step, L, P, x, y, z, yaw); }
@@ -104,14 +181,14 @@ export class Terrain {
     return new Terrain(g, k, t.step);
   }
 
-  private static shift(h: Float32Array, n: number, k: number, s: number): Float32Array {
-    const out = new Float32Array(k * k), i0 = Math.floor(s), f = s - i0, last = n - 1;
-    const at = (i: number) => Math.min(Math.max(i, 0), last);
+  private static base(raw: Uint16Array, m: number, tiles: number, k: number, s: number, grid: number[], off: number[]): Float32Array {
+    const out = new Float32Array(k * k), w = tiles * m, per = m * m;
+    const at = (i: number) => Math.min(Math.max(i + s, 0), w - 1);
     for (let r = 0; r < k; r++) {
-      const ra = at(r + i0) * n, rb = at(r + i0 + 1) * n;
+      const R = at(r), ty = Math.floor(R / m), rr = R - ty * m;
       for (let c = 0; c < k; c++) {
-        const ca = at(c + i0), cb = at(c + i0 + 1);
-        out[r * k + c] = (h[ra + ca] * (1 - f) + h[ra + cb] * f) * (1 - f) + (h[rb + ca] * (1 - f) + h[rb + cb] * f) * f;
+        const C = at(c), tx = Math.floor(C / m), j = ty * tiles + tx;
+        out[r * k + c] = (raw[grid[j] * per + rr * m + C - tx * m] - 32768) / 128 + off[j];
       }
     }
     return out;
@@ -136,35 +213,6 @@ export class Terrain {
       const w00 = q00 ? (1 - tx) * (1 - ty) : 0, w10 = q10 ? tx * (1 - ty) : 0, w01 = q01 ? (1 - tx) * ty : 0, w11 = q11 ? tx * ty : 0;
       const v = P.b + (w00 * q00 + w10 * q10 + w01 * q01 + w11 * q11) / (w00 + w10 + w01 + w11) / 32 + Z, j = r * n + col;
       if (v > h[j]) h[j] = v;
-    }
-  }
-
-  private static shieldRamp(h: Float32Array, n: number, m: number, tiles: number, off: number[], step: number, at: (p: number, r: number, c: number) => number, low: number[]) {
-    const up = off.flatMap((o, k) => (o > 0 ? [k] : []));
-    if (!up.length || low.some((i) => i < 0)) return;
-    const L = RAMP_M / step;
-    let r0 = n, r1 = 0, c0 = n, c1 = 0;
-    for (const k of up) {
-      const ty = Math.floor(k / tiles), tx = k % tiles;
-      r0 = Math.min(r0, ty * m - L); r1 = Math.max(r1, (ty + 1) * m + L); c0 = Math.min(c0, tx * m - L); c1 = Math.max(c1, (tx + 1) * m + L);
-    }
-    r0 = Math.max(0, Math.floor(r0)); c0 = Math.max(0, Math.floor(c0)); r1 = Math.min(n - 1, Math.ceil(r1)); c1 = Math.min(n - 1, Math.ceil(c1));
-    const W = c1 - c0 + 1, D = new Float32Array(W * (r1 - r0 + 1)).fill(Infinity), O = new Float32Array(D.length);
-    for (const k of up) {
-      const ty = Math.floor(k / tiles), tx = k % tiles;
-      for (let r = Math.max(r0, Math.floor(ty * m - L)); r <= Math.min(r1, Math.ceil((ty + 1) * m + L)); r++) {
-        const dy = Math.max(ty * m - r, r - (ty + 1) * m, 0);
-        for (let c = Math.max(c0, Math.floor(tx * m - L)); c <= Math.min(c1, Math.ceil((tx + 1) * m + L)); c++) {
-          const d = Math.hypot(Math.max(tx * m - c, c - (tx + 1) * m, 0), dy), i = (r - r0) * W + c - c0;
-          if (d < D[i]) { D[i] = d; O[i] = off[k]; }
-        }
-      }
-    }
-    for (let r = r0; r <= r1; r++) for (let c = c0; c <= c1; c++) {
-      const i = (r - r0) * W + c - c0, d = D[i];
-      if (!(d > 0 && d < L)) continue;
-      const tx = Math.min(tiles - 1, Math.floor(c / m)), ty = Math.min(tiles - 1, Math.floor(r / m)), s = d / L, w = s * s * (3 - 2 * s), j = r * n + c;
-      h[j] = (1 - w) * (at(low[(tx % 4) + 4 * (ty % 4)], r - ty * m, c - tx * m) + O[i]) + w * h[j];
     }
   }
 
