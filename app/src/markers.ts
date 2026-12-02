@@ -1,5 +1,8 @@
 import { program, loadImage, texture, sharedTexture } from './gl';
 import type { Icons, Layer } from './types';
+import { MAP_M } from './coords';
+
+export const iconScale = (ppm: number, w: number, h: number) => Math.min(1.25, Math.max(0.8, Math.sqrt(ppm / ((Math.min(w, h) / MAP_M) * 1.5))));
 
 const FS = `#version 300 es
 precision highp float;
@@ -53,6 +56,16 @@ void main() {
 
 interface Buf { vao: WebGLVertexArrayObject; count: number }
 
+function pack(L: Layer): Float32Array {
+  const arr = new Float32Array(L.points.length * 4);
+  let n = 0;
+  L.points.forEach((p, i) => {
+    if (L.off?.has(i)) return;
+    arr.set([p.x, p.y, p.z, (p.icon ?? L.icon) + (p.c === undefined ? 0 : (1 - p.c) * 0.99)], n++ * 4);
+  });
+  return arr.subarray(0, n * 4);
+}
+
 export class Markers {
   readonly p2: WebGLProgram;
   readonly p3: WebGLProgram;
@@ -69,11 +82,7 @@ export class Markers {
   constructor(private gl: WebGL2RenderingContext, private icons: Icons, layers: Layer[], redraw: () => void) {
     this.p2 = program(gl, VS2, FS);
     this.p3 = program(gl, VS3, FS);
-    for (const L of layers) {
-      const arr = new Float32Array(L.points.length * 4);
-      L.points.forEach((p, i) => arr.set([p.x, p.y, p.z, (p.icon ?? L.icon) + (p.c === undefined ? 0 : (1 - p.c) * 0.99)], i * 4));
-      this.bufs.set(L.id, this.vao(arr, gl.STATIC_DRAW)[0]);
-    }
+    for (const L of layers) this.bufs.set(L.id, this.vao(pack(L), gl.STATIC_DRAW)[0]);
     [this.one, this.oneBuf] = this.vao(new Float32Array(4), gl.DYNAMIC_DRAW);
     sharedTexture(gl, icons.file, () => loadImage(icons.file).then((img) => texture(gl, img))).then((t) => { if (!this.disposed) { this.atlas = t; redraw(); } });
   }
@@ -141,13 +150,12 @@ export class Markers {
   }
 
   set(L: Layer) {
-    const gl = this.gl, arr = new Float32Array(L.points.length * 4);
-    L.points.forEach((p, i) => arr.set([p.x, p.y, p.z, p.icon ?? L.icon], i * 4));
+    const gl = this.gl, arr = pack(L);
     const b = this.dyn.get(L.id), cur = this.bufs.get(L.id);
     if (b && cur) {
       gl.bindBuffer(gl.ARRAY_BUFFER, b);
       gl.bufferData(gl.ARRAY_BUFFER, arr, gl.DYNAMIC_DRAW);
-      cur.count = L.points.length;
+      cur.count = arr.length / 4;
     } else {
       const [buf, wb] = this.vao(arr, gl.DYNAMIC_DRAW);
       this.bufs.set(L.id, buf); this.dyn.set(L.id, wb);

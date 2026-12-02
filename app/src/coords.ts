@@ -17,6 +17,7 @@ const DD_NODES = [
 
 export const HAGGA: Geo = { size: 8128, n: 8, letters: 'ABCDEFGH', lettersAreRows: false };
 export const DEEP: Geo = { size: 24384, n: 9, letters: 'ABCDEFGHI', lettersAreRows: true, nodes: DD_NODES };
+export const POLAR: Geo = { size: 4064, n: 8, letters: 'ABCDEFGH', lettersAreRows: false };
 export const OVERLAND: Geo = { size: 3000, n: 1, letters: 'A', lettersAreRows: false };
 
 export let MAP_M = HAGGA.size;
@@ -84,6 +85,11 @@ export function gridRef(x: number, y: number, g: Geo = G): string {
   return `${sectorName(c, r, g)} ${String(sx).padStart(2, '0')} ${String(sy).padStart(2, '0')}`;
 }
 
+export function sectorBox(x: number, y: number, g: Geo = G): number[] {
+  const [c, r] = locate(x, y, g), q = quad(g, c, r), xs = [q[0], q[2], q[4], q[6]], ys = [q[1], q[3], q[5], q[7]];
+  return [Math.max(0, Math.min(...xs)), Math.max(0, Math.min(...ys)), Math.min(g.size, Math.max(...xs)), Math.min(g.size, Math.max(...ys))];
+}
+
 export function sectorCorner(c: number, r: number, g: Geo = G): [number, number] {
   const [x, y] = node(g, c, r);
   return [Math.min(Math.max(x, 0), g.size), Math.min(Math.max(y, 0), g.size)];
@@ -111,6 +117,58 @@ export function gridLines(g: Geo = G): number[] {
   for (let j = 0; j <= n; j++) for (let i = 0; i < n; i++) out.push(...clip([...node(g, i, j), ...node(g, i + 1, j)], M));
   return out;
 }
+
+export function gridShape(g: Geo = G) {
+  const n = g.n, nodes = new Float32Array(200);
+  for (let j = 0; j <= n; j++) for (let i = 0; i <= n; i++) { const [x, y] = node(g, i, j), k = (j * (n + 1) + i) * 2; nodes[k] = x; nodes[k + 1] = y; }
+  const [x0, y0] = node(g, 0, 0), [x1, y1] = node(g, n, n);
+  return { n, nodes, fit: [x0, y0, (x1 - x0) / n, (y1 - y0) / n], border: !!g.nodes };
+}
+
+export type GridShape = ReturnType<typeof gridShape>;
+
+export function setGrid(gl: WebGL2RenderingContext, p: WebGLProgram, gs: GridShape | null, size: number) {
+  gl.uniform4f(gl.getUniformLocation(p, 'u_grid'), gs ? 1 : 0, gs?.n ?? 0, gs?.border ? 1 : 0, size);
+  if (!gs) return;
+  gl.uniform4fv(gl.getUniformLocation(p, 'u_gfit'), gs.fit);
+  gl.uniform4fv(gl.getUniformLocation(p, 'u_gn'), gs.nodes);
+}
+
+export const GRID_GLSL = `
+uniform vec4 u_grid;
+uniform vec4 u_gfit;
+uniform vec4 u_gn[50];
+vec2 gnode(int i, int j, bool h) {
+  int n1 = int(u_grid.y) + 1, k = h ? i * n1 + j : j * n1 + i;
+  vec4 q = u_gn[k >> 1];
+  vec2 v = (k & 1) == 0 ? q.xy : q.zw;
+  return h ? v.yx : v;
+}
+float gdist(vec2 q, bool h) {
+  int n = int(u_grid.y);
+  vec2 o0 = h ? u_gfit.yx : u_gfit.xy, s = h ? u_gfit.wz : u_gfit.zw;
+  int i0 = int(floor((q.x - o0.x) / s.x + 0.5)), j0 = clamp(int(floor((q.y - o0.y) / s.y)), 0, n - 1);
+  float best = 1e9;
+  for (int k = -1; k <= 1; k++) {
+    int i = clamp(i0 + k, 0, n), j = j0;
+    vec2 a = gnode(i, j, h), b = gnode(i, j + 1, h);
+    if (q.y < a.y && j > 0) { j--; b = a; a = gnode(i, j, h); }
+    else if (q.y > b.y && j < n - 1) { j++; a = b; b = gnode(i, j + 1, h); }
+    float d = q.x - mix(a.x, b.x, clamp((q.y - a.y) / (b.y - a.y), 0.0, 1.0));
+    if (abs(d) < abs(best)) best = d;
+  }
+  return best;
+}
+float gcov(float d, float fw) { return clamp(1.5 - abs(d) / fw, 0.0, 1.0); }
+vec3 gridded(vec3 c, vec2 p) {
+  if (u_grid.x < 0.5) return c;
+  float S = u_grid.w, bx = p.x < S * 0.5 ? p.x : p.x - S, by = p.y < S * 0.5 ? p.y : p.y - S;
+  float fx = max(length(vec2(dFdx(p.x), dFdy(p.x))), 1e-4), fy = max(length(vec2(dFdx(p.y), dFdy(p.y))), 1e-4);
+  float g = max(gcov(gdist(p, false), fx), gcov(gdist(p.yx, true), fy));
+  g = max(g, max(gcov(bx, fx), gcov(by, fy)) * u_grid.z);
+  vec3 ink = mix(vec3(1.0), vec3(0.10, 0.07, 0.05), smoothstep(0.55, 0.70, dot(c, vec3(0.3, 0.6, 0.1))));
+  return mix(c, ink, 0.30 * g);
+}`;
 
 export function parseGrid(q: string): [number, number] | null {
   const L = G.letters, last = L[L.length - 1];

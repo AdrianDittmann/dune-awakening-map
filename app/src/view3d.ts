@@ -1,11 +1,13 @@
 import { program, loadImage, bundleTiles, texture, type TileSource } from './gl';
-import { blob } from './data';
-import { MAP_M, Terrain } from './coords';
+import { blob, pngRGB } from './data';
+import { MAP_M, SECTOR_M, Terrain, gridShape, GRID_GLSL, setGrid, HAGGA } from './coords';
+import { MAX_PPM } from './map2d';
 import type { Layer, MapData, Pick } from './types';
-import type { Markers } from './markers';
-import { Geo } from './geo';
+import { iconScale, type Markers } from './markers';
+import { Geo, type Caps } from './geo';
 import { HAZ_GLSL, Lines, type HazOn } from './hazard';
 import { Lod, mesh, tiles, INST_W, TILE } from './lod';
+import { zoomPath, ease, type Path } from './fly';
 
 const TERRAIN_VS = `#version 300 es
 uniform highp sampler2D u_h;
@@ -60,25 +62,46 @@ uniform sampler2D u_hole;
 uniform sampler2D u_ov;
 uniform vec3 u_eye;
 uniform float u_size;
+uniform float u_fog;
 uniform vec2 u_hf;
+uniform float u_flat;
+uniform sampler2D u_pt0;
+uniform sampler2D u_pt1;
+uniform sampler2D u_pt2;
+uniform sampler2D u_pt3;
+uniform vec4 u_pr[4];
+uniform vec4 u_pa;
 in vec2 v_uv;
 in vec3 v_nrm;
 in vec3 v_w;
 out vec4 o;
+${GRID_GLSL}
+vec3 patched(sampler2D s, vec4 r, float a, vec3 b, vec2 dx, vec2 dy) {
+  if (a <= 0.0) return b;
+  vec2 q = (v_w.xz - r.xy) / r.zw;
+  if (q.x < 0.0 || q.y < 0.0 || q.x > 1.0 || q.y > 1.0) return b;
+  vec2 e = min(q, 1.0 - q) * r.zw;
+  return mix(b, textureGrad(s, q, dx / r.zw, dy / r.zw).rgb, a * smoothstep(0.0, 8.0, min(e.x, e.y)));
+}
 void main() {
   vec2 hs = vec2(textureSize(u_hole, 0));
   if (hs.x > 1.0 && texture(u_hole, ((v_w.xz - u_hf.x) * (hs - 1.0) / u_hf.y + 0.5) / hs).r > 0.5) discard;
   vec3 base = texture(u_tex, v_uv).rgb;
+  vec2 dx = dFdx(v_w.xz), dy = dFdy(v_w.xz);
+  base = patched(u_pt0, u_pr[0], u_pa.x, base, dx, dy);
+  base = patched(u_pt1, u_pr[1], u_pa.y, base, dx, dy);
+  base = patched(u_pt2, u_pr[2], u_pa.z, base, dx, dy);
+  base = patched(u_pt3, u_pr[3], u_pa.w, base, dx, dy);
   float l = max(dot(normalize(v_nrm), vec3(0.5726, 0.3879, 0.5726)), 0.0);
-  vec3 c = base * (0.84 + 0.26 * l);
+  vec3 c = base * mix((0.84 + 0.26 * l) / 0.9409, 1.0, u_flat);
   vec4 ov = texture(u_ov, v_uv);
   c = c * (1.0 - ov.a) + ov.rgb;
   if (u_hazOn.x + u_hazOn.y > 0.5) {
     vec4 hz = hazard(v_w.xz, v_uv, max(length(dFdx(v_w.xz)), length(dFdy(v_w.xz))));
     c = c * (1.0 - hz.a) + hz.rgb;
   }
-  float f = 1.0 - exp(-distance(v_w, u_eye) / (u_size * 1.1));
-  o = vec4(mix(c, vec3(0.80, 0.70, 0.58), f * 0.55), 1.0);
+  float f = (1.0 - exp(-distance(v_w, u_eye) / (u_fog * 1.1))) * 0.55 * (1.0 - u_flat);
+  o = vec4(gridded(mix(c, vec3(0.80, 0.70, 0.58), f), v_w.xz), 1.0);
 }`;
 
 const OV_VS = `#version 300 es
@@ -114,17 +137,18 @@ function persp(fov: number, asp: number, n: number, f: number): M4 {
   o[0] = t / asp; o[5] = t; o[10] = (f + n) / (n - f); o[11] = -1; o[14] = (2 * f * n) / (n - f);
   return o;
 }
-function lookAt(e: number[], c: number[]): M4 {
-  const z = norm([e[0] - c[0], e[1] - c[1], e[2] - c[2]]);
-  const x = norm(cross([0, 1, 0], z));
-  const y = cross(z, x);
+function view(e: number[], yaw: number, pitch: number): M4 {
+  const cp = Math.cos(pitch), z = [cp * Math.sin(yaw), Math.sin(pitch), cp * Math.cos(yaw)], x = [Math.cos(yaw), 0, -Math.sin(yaw)], y = cross(z, x);
   const o = new Float32Array(16);
   o.set([x[0], y[0], z[0], 0, x[1], y[1], z[1], 0, x[2], y[2], z[2], 0, -dot(x, e), -dot(y, e), -dot(z, e), 1]);
   return o;
 }
 const dot = (a: number[], b: number[]) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 const cross = (a: number[], b: number[]) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
-const norm = (a: number[]) => { const l = Math.hypot(a[0], a[1], a[2]); return [a[0] / l, a[1] / l, a[2] / l]; };
+const FOV = 0.75, TAN = Math.tan(FOV / 2), TAU = Math.PI * 2, MIN_DIST = 40, FOV_TOP = 0.2, PATCH_NEAR = 4000;
+export const TOP = Math.PI / 2;
+export type Cam = [number, number, number, number, number, number, number];
+const smooth = (a: number, b: number, x: number) => { const t = Math.min(Math.max((x - a) / (b - a), 0), 1); return t * t * (3 - 2 * t); };
 
 export class View3D {
   tx = MAP_M / 2;
@@ -133,6 +157,10 @@ export class View3D {
   dist = MAP_M * 0.935;
   yaw = 0.35;
   pitch = 0.62;
+  inset = 0;
+  insetBottom = 0;
+  eyeAt: number[] | null = null;
+  h0 = 0;
   w = 1;
   h = 1;
   dpr = 1;
@@ -141,7 +169,13 @@ export class View3D {
   pin: { x: number; y: number; z?: number } | null = null;
   overlays?: Map<string, number>;
   overlayTex?: (name: string) => WebGLTexture | undefined;
+  patchTex?: (ids: number[]) => ([WebGLTexture, number] | undefined)[];
   haz: HazOn = { q: true, d: true };
+  grid = true;
+  roofs = true;
+  private wide = 0;
+  private cutTex = new Map<string, { tex: WebGLTexture; caps: Caps | null } | 'loading' | 'failed'>();
+  private gridOf: ReturnType<typeof gridShape> | null = null;
   private hazTex: WebGLTexture | null = null;
   private lines: Lines | null = null;
   private ovProg!: WebGLProgram;
@@ -163,6 +197,7 @@ export class View3D {
   private eye = [0, 0, 0];
   readonly geo: Geo;
   private disposed = false;
+  private anim: { t0: number; path: Path; z0: number; z1: number; yaw0: number; yaw1: number; p0: number; w0: number; done?: () => void } | null = null;
 
   constructor(private gl: WebGL2RenderingContext, private data: MapData, private terrain: Terrain, private all: Layer[], private markers: Markers, private src: TileSource, private redraw: () => void) {
     this.geo = new Geo(gl);
@@ -260,7 +295,10 @@ export class View3D {
     if (!this.inited) this.init();
     const dd = this.data.world === 'dd', n2 = String(this.data.layout ?? 0).padStart(2, '0');
     const geo = this.data.geo ? `./${this.data.geo}` : this.data.terrain.none ? '' : dd ? './data/geo/dd.json' : './data/geo/hagga.json';
-    if (geo) this.geo.load(geo, this.redraw, { layout: +n2, masks: !this.data.world, clip: this.data.terrain.none ? [0, 0, MAP_M, MAP_M] : undefined });
+    if (geo) this.geo.load(geo, this.redraw, { layout: +n2, masks: !this.data.world, clip: [0, 0, MAP_M, MAP_M], polar: this.data.world === 'polar' });
+    const c3 = this.data.cut3d;
+    this.geo.soft = (c3?.soft ?? []).reduce((m, s) => m | (1 << s), 0);
+    this.geo.big = c3?.big ?? 0;
     if (this.data.terrain.none) return;
     const hz = this.data.hazards;
     if (hz) loadImage(`./${hz.tex}`).then((img) => {
@@ -308,36 +346,237 @@ export class View3D {
     if (this.idx) gl.deleteBuffer(this.idx);
     if (this.instTex) gl.deleteTexture(this.instTex);
     gl.deleteVertexArray(this.emptyVao);
+    for (const t of this.cutTex.values()) if (typeof t !== 'string') { gl.deleteTexture(t.tex); if (t.caps) this.geo.freeCaps(t.caps); }
+  }
+
+  private bindPatches() {
+    const gl = this.gl, ps = this.data.patches, pr = new Float32Array(16), pa = [0, 0, 0, 0];
+    if (ps && this.patchTex && !this.data.terrain.none) {
+      const near = ps.map((p, i) => [Math.hypot(Math.max(p.x - this.tx, 0, this.tx - p.x - p.w), Math.max(p.y - this.ty, 0, this.ty - p.y - p.h)), i])
+        .filter(([d, i]) => Math.min(ps[i].w, ps[i].h) * this.ppm >= 48 && d < Math.max(1500, 3 * this.dist))
+        .sort((a, b) => a[0] - b[0]).slice(0, 4).map(([, i]) => i);
+      const got = this.patchTex(near), now = performance.now();
+      got.forEach((e, k) => {
+        if (!e) return;
+        const p = ps[near[k]], a = Math.min(1, (now - e[1]) / 180);
+        if (a < 1) this.redraw();
+        gl.activeTexture(gl.TEXTURE9 + k);
+        gl.bindTexture(gl.TEXTURE_2D, e[0]);
+        pr.set([p.x, p.y, p.w, p.h], k * 4);
+        pa[k] = a;
+      });
+    }
+    for (let k = 0; k < 4; k++) gl.uniform1i(gl.getUniformLocation(this.tProg, `u_pt${k}`), 9 + k);
+    gl.uniform4fv(gl.getUniformLocation(this.tProg, 'u_pr'), pr);
+    gl.uniform4fv(gl.getUniformLocation(this.tProg, 'u_pa'), pa);
+    gl.activeTexture(gl.TEXTURE0);
+  }
+
+  private lowest(): number {
+    let lo = Infinity;
+    for (const v of this.terrain.h) if (v > -1000 && v < lo) lo = v;
+    return lo;
+  }
+
+  warm(x: number, y: number, ppm: number) {
+    const c3 = this.data.cut3d;
+    if (this.roofs || !c3) return;
+    if (c3.file) { this.loadCut(c3.file, [0, 0, c3.mpp]); return; }
+    const dist = this.distFor(ppm);
+    if (!this.data.patches || dist >= PATCH_NEAR) return;
+    for (const p of this.data.patches) {
+      if (p.c3 && Math.hypot(Math.max(p.x - x, 0, x - p.x - p.w), Math.max(p.y - y, 0, y - p.y - p.h)) < Math.max(300, dist) * 1.5) this.loadCut(p.c3, [p.x, p.y, c3.mpp]);
+    }
+  }
+
+  private cutFor(): Geo['cut'] {
+    const c3 = this.data.cut3d;
+    if (this.roofs || !c3) return null;
+    let key = '', r: number[] = [], hold: number[] = [];
+    if (c3.file) { key = c3.file; r = [0, 0, c3.mpp]; hold = [MAP_M, MAP_M]; }
+    else if (this.data.patches && this.dist < PATCH_NEAR) {
+      let best = Infinity;
+      for (const p of this.data.patches) {
+        if (!p.c3) continue;
+        const d = Math.hypot(Math.max(p.x - this.tx, 0, this.tx - p.x - p.w), Math.max(p.y - this.ty, 0, this.ty - p.y - p.h));
+        if (d < best && d < Math.max(300, this.dist)) { best = d; key = p.c3; r = [p.x, p.y, c3.mpp]; hold = [p.w, p.h]; }
+      }
+    }
+    if (!key) return null;
+    const t = this.loadCut(key, r);
+    if (t === 'failed') return null;
+    return t === 'loading' ? { tex: null, r, caps: null, hold } : { tex: t.tex, r, caps: t.caps };
+  }
+
+  private loadCut(key: string, r: number[]) {
+    const t = this.cutTex.get(key);
+    if (t === undefined) {
+      this.cutTex.set(key, 'loading');
+      blob(`./${key}`).then(pngRGB).then(({ w, h, px }) => {
+        if (this.disposed) return;
+        const gl = this.gl, tx = gl.createTexture()!;
+        gl.bindTexture(gl.TEXTURE_2D, tx);
+        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB8, w, h, 0, gl.RGB, gl.UNSIGNED_BYTE, px);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        this.cutTex.set(key, { tex: tx, caps: this.geo.caps(px, w, h, r[0], r[1], r[2], this.data.terrain.none ? this.lowest() : null) });
+        this.redraw();
+      }).catch(() => { this.cutTex.set(key, 'failed'); this.redraw(); });
+      return 'loading' as const;
+    }
+    return t;
   }
 
   resize(w: number, h: number, dpr: number) {
     if (w < 2 || h < 2) return;
     this.w = w; this.h = h; this.dpr = dpr;
+    if (this.h0 && !this.eyeAt && Math.abs(h - this.h0) < 1) this.h0 = 0;
   }
 
-  focus(x: number, y: number, z?: number) { this.tx = x; this.ty = y; this.tz = z ?? NaN; }
+  private flat() { return this.eyeAt ? 0 : (1 - this.wide) * smooth(1.2, TOP, this.pitch); }
+
+  get rise() { return 1 - this.flat(); }
+
+  private tanHalf() { return this.h0 ? (TAN * this.h) / this.h0 : Math.tan((FOV + (FOV_TOP - FOV) * this.flat()) / 2); }
+
+  private reach() { return (this.dist * TAN) / this.tanHalf(); }
+
+  iconScale() { return iconScale(this.ppm, this.w, this.h); }
+
+  flightEye(): number[] { this.wide = 1; return this.eyeNow(); }
+
+  private ground(x: number, y: number) { return this.terrain.at(Math.min(Math.max(x, 0), MAP_M), Math.min(Math.max(y, 0), MAP_M)); }
+
+  eyeNow(): number[] {
+    if (this.eyeAt) return [...this.eyeAt];
+    const th = Number.isFinite(this.tz) ? this.tz : this.terrain.at(this.tx, this.ty), cp = Math.cos(this.pitch), R = this.reach();
+    return [this.tx + R * cp * Math.sin(this.yaw), th + R * Math.sin(this.pitch), this.ty + R * cp * Math.cos(this.yaw)];
+  }
+
+  land() {
+    const e = this.eyeAt;
+    if (!e) return;
+    this.eyeAt = null;
+    const cp = Math.cos(this.pitch), d = [cp * Math.sin(this.yaw), Math.sin(this.pitch), cp * Math.cos(this.yaw)];
+    const agl = Math.max(e[1] - this.ground(e[0], e[2]), 1), step = Math.max(1, agl * 0.02), far = MAP_M * 2;
+    const below = (t: number) => {
+      const x = e[0] - d[0] * t, y = e[2] - d[2] * t;
+      return x >= 0 && y >= 0 && x <= MAP_M && y <= MAP_M && e[1] - d[1] * t <= this.terrain.at(x, y);
+    };
+    let D = 0;
+    for (let t = step, prev = 0; t <= far; prev = t, t += Math.max(step, t * 0.01)) {
+      if (!below(t)) continue;
+      let lo = prev, hi = t;
+      for (let k = 0; k < 20; k++) { const m = (lo + hi) / 2; if (below(m)) hi = m; else lo = m; }
+      D = hi;
+      break;
+    }
+    if (!D) D = Math.min(Math.max(agl, 150), 3000);
+    this.wide = 1;
+    this.tx = e[0] - d[0] * D; this.tz = e[1] - d[1] * D; this.ty = e[2] - d[2] * D; this.dist = (D * this.tanHalf()) / TAN;
+  }
+
+  get ppm() { return this.h / (2 * this.dist * TAN); }
+
+  maxDist() { return this.h / (2 * TAN * (Math.min(this.w, this.h) / MAP_M) * 0.6); }
+
+  private minDist() { return Math.max(MIN_DIST, this.h / (2 * MAX_PPM * TAN)); }
+
+  private distFor(ppm: number) { return Math.min(Math.max(this.h / (2 * ppm * TAN), this.minDist()), this.maxDist()); }
+
+  centre(): [number, number, number] {
+    const g = this.groundAt((this.w + this.inset) / 2, (this.h - this.insetBottom) / 2);
+    if (!g) return [this.tx, this.ty, this.ppm];
+    const e = this.eyeNow(), D = Math.hypot(g[0] - e[0], g[2] - e[1], g[1] - e[2]);
+    return [g[0], g[1], this.h / (2 * D * this.tanHalf())];
+  }
+
+  cam(): Cam { return [this.tx, this.ty, this.tz, this.dist, this.yaw, this.pitch, this.wide]; }
+
+  setCam(c: Cam) { this.stop(); [this.tx, this.ty, this.tz, this.dist, this.yaw, this.pitch, this.wide] = c; }
+
+  topDown(x: number, y: number, ppm: number) {
+    this.stop();
+    this.tx = x; this.ty = y; this.yaw = 0; this.pitch = TOP; this.wide = 0;
+    this.dist = this.distFor(ppm);
+    const k = this.h / (2 * this.dist * TAN), hw = ((this.w - this.inset) / k) * 0.4, hh = ((this.h - this.insetBottom) / k) * 0.4;
+    let s = 0;
+    for (let j = -2; j <= 2; j++) for (let i = -2; i <= 2; i++) s += this.ground(x + (i / 2) * hw, y + (j / 2) * hh);
+    this.tz = s / 25;
+  }
+
+  flyTo(x: number, y: number, z: number | undefined, ppm: number, done?: () => void, top = 0) {
+    this.eyeAt = null;
+    const d1 = this.distFor(ppm), z0 = Number.isFinite(this.tz) ? this.tz : this.terrain.at(this.tx, this.ty), z1 = z ?? this.terrain.at(x, y);
+    const path = zoomPath([this.tx, this.ty, 2 * this.dist * TAN], [x, y - (top * d1 * TAN) / this.h, 2 * d1 * TAN]);
+    this.anim = { t0: performance.now(), path, z0, z1, yaw0: this.yaw, yaw1: Math.round(this.yaw / TAU) * TAU, p0: this.pitch, w0: this.wide, done };
+  }
+
+  groundAt(sx: number, sy: number): [number, number, number] | null {
+    const e = this.eyeNow(), th = this.tanHalf(), cp = Math.cos(this.pitch);
+    const a = ((sx / this.w) * 2 - 1 - this.inset / this.w) * th * (this.w / this.h), b = (1 - (sy / this.h) * 2 - this.insetBottom / this.h) * th;
+    const X = [Math.cos(this.yaw), 0, -Math.sin(this.yaw)], Z = [cp * Math.sin(this.yaw), Math.sin(this.pitch), cp * Math.cos(this.yaw)], Y = cross(Z, X);
+    const d = [0, 1, 2].map((i) => X[i] * a + Y[i] * b - Z[i]), n = Math.hypot(d[0], d[1], d[2]);
+    for (let i = 0; i < 3; i++) d[i] /= n;
+    const below = (t: number) => {
+      const x = e[0] + d[0] * t, y = e[2] + d[2] * t;
+      return x >= 0 && y >= 0 && x <= MAP_M && y <= MAP_M && e[1] + d[1] * t <= this.terrain.at(x, y);
+    };
+    const agl = Math.max(e[1] - this.ground(e[0], e[2]), 1), far = MAP_M * 2 + agl * 4;
+    for (let t = Math.max(1, agl * 0.01), prev = 0; t <= far; prev = t, t += Math.max(1, t * 0.01)) {
+      if (!below(t)) continue;
+      let lo = prev, hi = t;
+      for (let k = 0; k < 18; k++) { const m = (lo + hi) / 2; if (below(m)) hi = m; else lo = m; }
+      const x = e[0] + d[0] * hi, y = e[2] + d[2] * hi;
+      return [x, y, this.terrain.at(x, y)];
+    }
+    return null;
+  }
+
+  step(now: number): boolean {
+    const a = this.anim;
+    if (!a) return false;
+    const t = Math.min(1, (now - a.t0) / a.path.ms), u = ease(t), [x, y, w] = a.path(u);
+    this.tx = x; this.ty = y; this.dist = w / (2 * TAN); this.tz = a.z0 + (a.z1 - a.z0) * u;
+    this.yaw = a.yaw0 + (a.yaw1 - a.yaw0) * u; this.pitch = a.p0 + (TOP - a.p0) * u; this.wide = a.w0 * (1 - u);
+    this.clearGround();
+    if (t >= 1) { this.anim = null; a.done?.(); }
+    return true;
+  }
+
+  stop() { this.anim = null; }
+
+  private clearGround() {
+    const cp = Math.cos(this.pitch), R = this.reach(), ex = this.tx + R * cp * Math.sin(this.yaw), ey = this.ty + R * cp * Math.cos(this.yaw);
+    const floor = this.terrain.at(Math.min(Math.max(ex, 0), MAP_M), Math.min(Math.max(ey, 0), MAP_M)) + 10, eh = this.tz + R * Math.sin(this.pitch);
+    if (eh < floor) this.tz += floor - eh;
+  }
 
   orbit(dx: number, dy: number) {
     this.yaw -= dx * 0.005;
-    this.pitch = Math.min(1.45, Math.max(0.12, this.pitch + dy * 0.004));
+    this.pitch = Math.min(TOP, Math.max(Math.min(0.12, this.pitch), this.pitch + dy * 0.004));
+    if (this.pitch <= 1.2) this.wide = 0;
   }
 
   pan(dx: number, dy: number) {
     if (!Number.isFinite(this.tz)) this.tz = this.terrain.at(this.tx, this.ty);
-    const s = (Math.max(this.dist, 150) / this.h) * 0.9;
+    const k = (2 * TAN * this.dist) / this.h, sx = k, sy = k / Math.max(Math.sin(this.pitch), 0.35);
     const c = Math.cos(this.yaw), si = Math.sin(this.yaw);
-    this.tx = Math.min(Math.max(this.tx - (dx * c + dy * si) * s, 0), MAP_M);
-    this.ty = Math.min(Math.max(this.ty + (dx * si - dy * c) * s, 0), MAP_M);
+    this.tx = Math.min(Math.max(this.tx - dx * c * sx - dy * si * sy, 0), MAP_M);
+    this.ty = Math.min(Math.max(this.ty + dx * si * sx - dy * c * sy, 0), MAP_M);
     this.settle();
   }
 
   private settle() {
     const at = (x: number, y: number) => this.terrain.at(Math.min(Math.max(x, 0), MAP_M), Math.min(Math.max(y, 0), MAP_M));
-    const cp = Math.cos(this.pitch), d = [cp * Math.sin(this.yaw), Math.sin(this.pitch), cp * Math.cos(this.yaw)];
-    const e = [this.tx + this.dist * d[0], this.tz + this.dist * d[1], this.ty + this.dist * d[2]];
-    const floor = at(e[0], e[2]) + Math.max(15, this.dist * 0.04);
+    const cp = Math.cos(this.pitch), d = [cp * Math.sin(this.yaw), Math.sin(this.pitch), cp * Math.cos(this.yaw)], R = this.reach();
+    const e = [this.tx + R * d[0], this.tz + R * d[1], this.ty + R * d[2]];
+    const floor = at(e[0], e[2]) + Math.max(15, R * 0.04);
     if (e[1] < floor) { this.tz += floor - e[1]; e[1] = floor; }
-    const step = Math.max(4, this.dist / 256), far = Math.min(this.dist * 3, MAP_M * 1.72);
+    const step = Math.max(4, R / 256), far = Math.min(R * 3, (MAP_M * 1.72 * R) / this.dist);
     const below = (t: number) => {
       const x = e[0] - d[0] * t, y = e[2] - d[2] * t;
       return x >= 0 && y >= 0 && x <= MAP_M && y <= MAP_M && e[1] - d[1] * t <= this.terrain.at(x, y);
@@ -346,19 +585,47 @@ export class View3D {
       if (!below(t)) continue;
       let lo = prev, hi = t;
       for (let k = 0; k < 14; k++) { const m = (lo + hi) / 2; if (below(m)) hi = m; else lo = m; }
-      this.tx = e[0] - d[0] * hi; this.tz = e[1] - d[1] * hi; this.ty = e[2] - d[2] * hi; this.dist = hi;
+      this.tx = e[0] - d[0] * hi; this.tz = e[1] - d[1] * hi; this.ty = e[2] - d[2] * hi; this.dist = (hi * this.tanHalf()) / TAN;
       return;
     }
   }
 
-  zoom(f: number) { this.dist = Math.min(Math.max(this.dist * f, Math.min(150, this.dist)), MAP_M * 1.72); }
+  private zoomed(f: number) { return Math.min(Math.max(this.dist * f, Math.min(this.minDist(), this.dist)), Math.max(this.maxDist(), this.dist)); }
+
+  zoom(f: number) { this.dist = this.zoomed(f); this.settle(); }
+
+  zoomAt(sx: number, sy: number, f: number) {
+    const g = this.groundAt(sx, sy);
+    if (!g) { this.zoom(f); return; }
+    if (!Number.isFinite(this.tz)) this.tz = this.terrain.at(this.tx, this.ty);
+    const to = this.zoomed(f), k = to / this.dist;
+    this.tx = Math.min(Math.max(g[0] + (this.tx - g[0]) * k, 0), MAP_M);
+    this.ty = Math.min(Math.max(g[1] + (this.ty - g[1]) * k, 0), MAP_M);
+    this.tz = g[2] + (this.tz - g[2]) * k;
+    this.dist = to;
+    this.settle();
+  }
 
   private matrix(): M4 {
-    const th = Number.isFinite(this.tz) ? this.tz : this.terrain.at(this.tx, this.ty);
-    const e = [this.tx + this.dist * Math.cos(this.pitch) * Math.sin(this.yaw), th + this.dist * Math.sin(this.pitch), this.ty + this.dist * Math.cos(this.pitch) * Math.cos(this.yaw)];
+    const e = this.eyeNow(), agl = e[1] - this.ground(e[0], e[2]), R = this.reach();
+    const near = this.eyeAt ? Math.min(Math.max(agl * 0.25, 0.5), 20) : Math.max(0.5, Math.min(Math.max(5, R * 0.02), agl * 0.5));
+    const far = this.eyeAt ? MAP_M * 2.5 : R * 6 + MAP_M * 1.5;
     this.eye = e;
-    const p = persp(0.75, this.w / this.h, Math.max(5, this.dist * 0.02), this.dist * 6 + MAP_M * 1.5);
-    return mul(p, lookAt(e, [this.tx, th, this.ty]));
+    const p = persp(2 * Math.atan(this.tanHalf()), this.w / this.h, near, far);
+    p[8] = -this.inset / this.w; p[9] = -this.insetBottom / this.h;
+    return mul(p, view(e, this.yaw, this.pitch));
+  }
+
+  screen(x: number, y: number, z?: number): [number, number] {
+    const [sx, sy, w] = this.project(x, y, z ?? this.ground(x, y));
+    return w > 0 ? [sx, sy] : [NaN, NaN];
+  }
+
+  label(x: number, y: number): [number, number, number] {
+    const z = this.ground(x, y), [sx, sy, w] = this.project(x, y, z), e = this.eye;
+    if (w <= 0) return [NaN, NaN, 0];
+    const T = Math.max((e[1] - this.ground(e[0], e[2])) * 2.5, SECTOR_M * 1.6), d = Math.hypot(x - e[0], z - e[1], y - e[2]);
+    return [sx, sy, Math.min(Math.max((T - d) / (0.35 * T), 0), 1)];
   }
 
   project(x: number, y: number, z: number): [number, number, number] {
@@ -369,22 +636,24 @@ export class View3D {
     return [(cx / cw * 0.5 + 0.5) * this.w, (1 - (cy / cw * 0.5 + 0.5)) * this.h, cw];
   }
 
-  private px(L: Layer) { return L.size * 0.9; }
+  private px(L: Layer) { return L.size * this.iconScale(); }
 
   screenOf(L: Layer, i: number): [number, number, number] {
     const p = L.points[i], s = this.px(L), [x, y] = this.project(p.x, p.y, p.z);
-    return [x, y - s / 2 - 3, s / 2];
+    return [x, y - (s / 2 + 3) * this.rise, s / 2];
   }
 
   pick(sx: number, sy: number): Pick | null {
     let best: Pick | null = null, bd = Infinity;
+    const rise = this.rise;
     for (const L of this.order) {
       if (!this.layers.has(L.id) || L.hidden) continue;
       const s = this.px(L), r = Math.max(10, s / 2 + 2);
       L.points.forEach((p, i) => {
+        if (L.off?.has(i)) return;
         const [px, py, w] = this.project(p.x, p.y, p.z);
         if (w <= 0) return;
-        const d = (px - sx) ** 2 + (py - s / 2 - 3 - sy) ** 2;
+        const d = (px - sx) ** 2 + (py - (s / 2 + 3) * rise - sy) ** 2;
         if (d < r * r && d <= bd) { bd = d; best = { layer: L.id, index: i }; }
       });
     }
@@ -403,7 +672,9 @@ export class View3D {
     gl.disable(gl.BLEND);
     gl.useProgram(this.tProg);
     gl.uniformMatrix4fv(gl.getUniformLocation(this.tProg, 'u_vp'), false, this.vp);
+    const fog = Math.max(MAP_M, HAGGA.size);
     gl.uniform1f(gl.getUniformLocation(this.tProg, 'u_size'), MAP_M);
+    gl.uniform1f(gl.getUniformLocation(this.tProg, 'u_fog'), fog);
     gl.uniform2f(gl.getUniformLocation(this.tProg, 'u_hg'), this.terrain.step, this.terrain.n);
     gl.uniform2f(gl.getUniformLocation(this.tProg, 'u_hf'), this.data.terrain.holes_x0 ?? 0, (this.terrain.n - 1) * this.terrain.step);
     gl.uniform3fv(gl.getUniformLocation(this.tProg, 'u_eye'), this.eye);
@@ -426,10 +697,14 @@ export class View3D {
     gl.uniform2f(gl.getUniformLocation(this.tProg, 'u_hazOn'), hzOn && this.haz.q ? 1 : 0, hzOn && this.haz.d ? 1 : 0);
     gl.uniform1f(gl.getUniformLocation(this.tProg, 'u_hazRange'), this.data.hazards?.range ?? 32);
     gl.uniform1f(gl.getUniformLocation(this.tProg, 'u_dpr'), this.dpr);
+    const gs = this.grid ? (this.gridOf ??= gridShape()) : null, flat = this.flat();
+    setGrid(gl, this.tProg, gs, MAP_M);
+    gl.uniform1f(gl.getUniformLocation(this.tProg, 'u_flat'), flat);
+    this.bindPatches();
     gl.bindVertexArray(this.emptyVao);
     const lod = this.lod;
     if (lod && !this.data.terrain.none) {
-      const W = this.w * this.dpr, H = this.h * this.dpr, f = H / (2 * Math.tan(0.375)), q = (this.terrain.n > 2048 ? 1.5 : 1) * Math.max(1, Math.sqrt((W * H) / 3e6));
+      const W = this.w * this.dpr, H = this.h * this.dpr, f = H / (2 * this.tanHalf()), q = (this.terrain.n > 2048 ? 1.5 : 1) * Math.max(1, Math.sqrt((W * H) / 3e6));
       const c = lod.select(this.eye, this.vp, f, q), M = lod.M;
       gl.activeTexture(gl.TEXTURE7);
       gl.bindTexture(gl.TEXTURE_2D, this.instTex);
@@ -445,8 +720,13 @@ export class View3D {
       }
     }
     gl.activeTexture(gl.TEXTURE0);
-    this.geo.update(this.tx, this.ty, this.dist);
-    this.geo.draw(this.vp, this.eye, this.h / (2 * Math.tan(0.375)), MAP_M, this.dist);
+    const fe = this.eyeAt, gd = fe ? Math.max(fe[1] - this.ground(fe[0], fe[2]), 60) : this.dist;
+    this.geo.update(fe ? fe[0] : this.tx, fe ? fe[2] : this.ty, gd);
+    this.geo.flat = flat;
+    this.geo.grid = gs;
+    this.geo.cut = this.cutFor();
+    this.geo.fog = fog;
+    this.geo.draw(this.vp, this.eye, this.h / (2 * this.tanHalf()), MAP_M, gd);
     if (this.lines && this.layers.has('exit') && !this.data.terrain.none) {
       gl.enable(gl.DEPTH_TEST);
       gl.disable(gl.BLEND);
@@ -455,15 +735,15 @@ export class View3D {
     gl.disable(gl.DEPTH_TEST);
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-    const m = this.markers, d = this.dpr, H = this.h * d;
-    const lift = (px: number) => (px / 2 + 3 * d) * 2 / H;
+    const m = this.markers, d = this.dpr, H = this.h * d, k = this.iconScale(), rise = 1 - flat;
+    const lift = (px: number) => (((px / 2 + 3 * d) * 2) / H) * rise;
     if (m.begin3d(this.vp)) {
       for (const L of this.order) if (this.layers.has(L.id) && !L.hidden) { const px = this.px(L) * d; m.layer(L.id, px, lift(px)); }
-      if (this.pin) { const px = 30 * d; m.single(this.pin.x, this.pin.y, this.pin.z ?? this.terrain.at(this.pin.x, this.pin.y), this.data.icons.pin, px, lift(px)); }
+      if (this.pin) { const px = 30 * k * d; m.single(this.pin.x, this.pin.y, this.pin.z ?? this.terrain.at(this.pin.x, this.pin.y), this.data.icons.pin, px, lift(px)); }
       if (this.selected) {
         const L = this.all.find((l) => l.id === this.selected!.layer);
         const p = L?.points[this.selected.index];
-        if (L && p) { const px = Math.max(30, L.size * 1.45) * d; m.single(p.x, p.y, p.z, p.icon ?? L.icon, px, lift(px)); }
+        if (L && p) { const px = Math.max(30, L.size * 1.45) * k * d; m.single(p.x, p.y, p.z, p.icon ?? L.icon, px, lift(px)); }
       }
       m.end();
     }

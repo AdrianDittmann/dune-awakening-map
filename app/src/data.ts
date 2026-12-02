@@ -77,6 +77,37 @@ export const shared = <T>(url: string): Promise<T> => memo<T>(url, () => text(ur
 
 export const blob = (url: string): Promise<Blob> => memo<Blob>(url, () => get(url).then((r) => r.blob()).then((b) => [b, b.size]));
 
+export async function pngRGB(b: Blob): Promise<{ w: number; h: number; px: Uint8Array }> {
+  const u = new Uint8Array(await b.arrayBuffer()), dv = new DataView(u.buffer, u.byteOffset, u.byteLength), idat: Uint8Array[] = [];
+  let at = 8, w = 0, h = 0;
+  while (at + 8 <= u.length) {
+    const len = dv.getUint32(at), type = String.fromCharCode(u[at + 4], u[at + 5], u[at + 6], u[at + 7]);
+    if (type === 'IHDR') {
+      w = dv.getUint32(at + 8); h = dv.getUint32(at + 12);
+      if (u[at + 16] !== 8 || u[at + 17] !== 2 || u[at + 20] !== 0) throw new Error('png: not 8-bit RGB');
+    } else if (type === 'IDAT') idat.push(u.slice(at + 8, at + 8 + len));
+    else if (type === 'IEND') break;
+    at += 12 + len;
+  }
+  const z = new Uint8Array(await new Response(new Blob(idat).stream().pipeThrough(new DecompressionStream('deflate'))).arrayBuffer());
+  const s = w * 3, px = new Uint8Array(s * h);
+  if (z.length < (s + 1) * h) throw new Error('png: short data');
+  for (let y = 0; y < h; y++) {
+    const f = z[y * (s + 1)], r = y * (s + 1) + 1, o = y * s, p = o - s;
+    if (f === 0) px.set(z.subarray(r, r + s), o);
+    else if (f === 1) for (let i = 0; i < s; i++) px[o + i] = z[r + i] + (i >= 3 ? px[o + i - 3] : 0);
+    else if (f === 2) for (let i = 0; i < s; i++) px[o + i] = z[r + i] + (y ? px[p + i] : 0);
+    else if (f === 3) for (let i = 0; i < s; i++) px[o + i] = z[r + i] + (((i >= 3 ? px[o + i - 3] : 0) + (y ? px[p + i] : 0)) >> 1);
+    else if (f === 4) for (let i = 0; i < s; i++) {
+      const a = i >= 3 ? px[o + i - 3] : 0, b2 = y ? px[p + i] : 0, c = i >= 3 && y ? px[p + i - 3] : 0;
+      const q = a + b2 - c, pa = Math.abs(q - a), pb = Math.abs(q - b2), pc = Math.abs(q - c);
+      px[o + i] = z[r + i] + (pa <= pb && pa <= pc ? a : pb <= pc ? b2 : c);
+    }
+    else throw new Error('png: bad filter');
+  }
+  return { w, h, px };
+}
+
 export async function prefetch(urls: string[]) {
   if (!(await disk())) return;
   for (const u of urls) {

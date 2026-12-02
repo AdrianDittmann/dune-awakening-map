@@ -1,47 +1,66 @@
-import { gridRef, parseGrid, sectorName, sectorCorner, MAP_M, SECTOR_M, HAGGA } from './coords';
-import type { Catalog, CNpc, Icons, Layer, MapData, Point, Resource } from './types';
+import { gridRef, parseGrid, sectorName, sectorCorner, sectorBox, MAP_M, SECTOR_M, HAGGA, POLAR, DEEP } from './coords';
+import type { Catalog, CItem, CNpc, Icons, Layer, MapData, Person, Point, QPlace, QStep, Quest, Quests, Resource } from './types';
 import { hazardAt } from './hazard';
+import { readLog, saveSeen, day, clock, type Visit } from './ddlog';
 
-export type WorldName = 'hagga' | 'dd' | 'om' | 'arrakeen' | 'harko';
+export type WorldName = 'hagga' | 'dd' | 'om' | 'arrakeen' | 'harko' | 'polar';
 
 export interface UIHooks {
   toggleLayer(id: string, on: boolean): void;
   toggleOverlay(name: string, on: boolean, alpha: number): void;
   toggleGrid(on: boolean): void;
+  toggleRoofs(on: boolean): void;
+  roofs: boolean;
   select(layer: string, index: number, fly: boolean): void;
-  pin(x: number, y: number, fly: boolean, z?: number): void;
+  pin(x: number, y: number, fly: boolean, z?: number, box?: number[]): void;
+  fit(id: string): void;
+  unmark(): void;
   saveMark(name: string, index: number): void;
   npc(index: number): void;
   deleteMark(index: number): void;
   clear(): void;
   mode(m: '2d' | '3d'): void;
+  fly(): void;
   world(w: WorldName, layout?: number): void;
   goto(w: WorldName, layer: string, sub: string, region?: string): void;
+  points(id: string): void;
+  place(pi: number, qi: number, si: number): void;
+  quests(): Promise<Quests>;
 }
+
+export interface UIState { zones?: string[]; grid?: boolean; scroll?: number[]; card?: string; q?: string }
 
 const DEFAULT_ON = new Set(['trade', 'outpost', 'fortress', 'wreck', 'ecolab', 'poi', 'crash', 'spice', 'flour', 'treasure', 'quickcave', 'arrive', 'exit']);
 const DEFAULT_ON_DD = new Set(['taxi', 'wreck', 'ecolab', 'spicem', 'spicel', 'quickcave', 'arrive', 'exit']);
 const DEFAULT_ON_OM = new Set(['gate', 'poi', 'landing']);
-const GROUP_ORDER = ['Overland', 'Locations', 'Dynamic events', 'Hazards', 'Travel'];
-const LAYER_ORDER = ['taxi', 'trade', 'outpost', 'camp', 'fortress', 'wreck', 'ecolab', 'cave', 'altar', 'control', 'house', 'quarter', 'crash', 'spice', 'spicem', 'spicel', 'flour', 'quickcave', 'arrive', 'exit', 'desert', 'rock', 'orni', 'buggy', 'npc', 'contract', 'loot'];
+const DEFAULT_ON_POLAR = new Set(['trade', 'outpost', 'wreck', 'dungeon', 'poi', 'cave', 'mines', 'arrive', 'exit']);
+const GROUP_ORDER = ['Overland', 'Locations', 'NPCs', 'Dynamic events', 'Hazards', 'Survival', 'Collectibles', 'Travel'];
+const LAYER_ORDER = ['taxi', 'trade', 'dungeon', 'outpost', 'camp', 'fortress', 'wreck', 'ecolab', 'cave', 'altar', 'control', 'vendor', 'quarter', 'house', 'trainer', 'giver', 'questnpc', 'crash', 'spice', 'spicem', 'spicel', 'flour', 'quickcave', 'mines', 'traps', 'heat', 'lore', 'intel', 'arrive', 'exit', 'desert', 'rock', 'slot', 'orni', 'buggy', 'npc', 'contract', 'loot'];
+const SCHOOL: Record<string, string> = { TrainerMentat: 'Mentat trainer', TrainerSwordmaster: 'Swordmaster trainer', TrainerBeneGesserit: 'Bene Gesserit trainer', TrainerPlanetologist: 'Planetologist trainer', TrainerTrooper: 'Trooper trainer' };
 const SINGULAR: Record<string, string> = {
   trade: 'Trading post', outpost: 'Enemy outpost', camp: 'Enemy camp', fortress: 'Fortress', wreck: 'Shipwreck', ecolab: 'Imperial Testing Station',
   cave: 'Cave', altar: 'Cave altar', control: 'Control point', house: 'House representative', quarter: 'Quartermaster', crash: 'Crashed-ship site',
   spice: 'Small spice field', flour: 'Flour sand field', treasure: 'Treasure hotspot', desert: 'Desert encounter slot', rock: 'Rock-island encounter slot', orni: 'Ornithopter spawn slot',
   buggy: 'Buggy spawn slot', npc: 'NPC spawn point', contract: 'Contract target', loot: 'Loot spawner',
-  taxi: 'Taxi service', spicem: 'Medium spice field', spicel: 'Large spice field', arrive: 'Overmap arrival', exit: 'Exit to the overmap', quickcave: 'Quicksand in a cave',
+  taxi: 'Taxi service', spicem: 'Medium spice field', spicel: 'Large spice field', arrive: 'Overland arrival', exit: 'Exit to the overland map', quickcave: 'Quicksand in a cave',
   gate: 'Entry gate', landing: 'Exit landing', poi: 'Overland place',
+  vendor: 'Vendor', trainer: 'Trainer', giver: 'Contract giver', questnpc: 'Quest NPC',
+  dungeon: 'Dungeon', mines: 'Mine', traps: 'Explosive trap', heat: 'Heat source', lore: 'Lore document', intel: 'Intel', slot: 'Camp encounter slot',
 };
 const GOAL = 10000;
 const TRACK_KEY = 'hagga-10k';
-const SWATCH: Record<string, string> = { mask_radiation: '#aac846', mask_crashzone: '#5ab4ff', mask_spicezone: '#e67828', mask_flourzone: '#eeeae0', mask_treasure: '#e8b034', 'dd/mask_pve': '#6ec896', 'dd/mask_flourzone': '#eeeae0', 'dd/mask_treasure': '#e8b034' };
+const SWATCH: Record<string, string> = { mask_radiation: '#aac846', mask_crashzone: '#5ab4ff', mask_spicezone: '#e67828', mask_flourzone: '#eeeae0', mask_treasure: '#e8b034', 'dd/mask_pve': '#6ec896', 'dd/mask_flourzone': '#eeeae0', 'dd/mask_treasure': '#e8b034', 'polar/mask_cold': '#6eaaff', 'polar/mask_compass': '#be6eff', 'polar/mask_treasure': '#e8b034' };
 const ZONE_ON = new Set(['haz:q', 'haz:d']);
 const ZONES: Record<string, Record<string, string>> = {
   hagga: { 'haz:q': 'Quicksand', 'haz:d': 'Drumsand', mask_radiation: 'Radiation zone', mask_crashzone: 'Crash spawn area', mask_spicezone: 'Spice spawn area', mask_flourzone: 'Flour sand area', mask_treasure: 'Treasure spawn area' },
   dd: { 'dd/mask_pve': 'Safe zone on the PvP map', 'dd/mask_flourzone': 'Flour sand area', 'dd/mask_treasure': 'Treasure spawn area' },
+  polar: { 'polar/mask_cold': 'Cold', 'polar/mask_compass': 'Compass anomalies', 'polar/mask_treasure': 'Treasure spawn area' },
 };
+const WORLD_NAME: Record<string, string> = { hagga: 'Hagga Basin', dd: 'Deep Desert', polar: 'Polar Cap', arrakeen: 'Arrakeen', harko: 'Harko Village', om: 'Overland' };
+const zoneKey = (w?: string) => (!w ? 'hagga' : w);
+const isGridded = (w?: string) => !w || w === 'dd' || w === 'polar';
 const KIND_WORD: Record<string, string> = { cave: 'cave', caves: 'cave', wreck: 'wreck', wrecks: 'wreck', shipwreck: 'wreck', shipwrecks: 'wreck', testing: 'ecolab', station: 'ecolab', stations: 'ecolab', lab: 'ecolab', ecolab: 'ecolab' };
-const KEYWORDS: Record<string, string> = { 'haz:q': 'hazard danger quick sand', 'haz:d': 'hazard danger drum sand worm', mask_flourzone: 'flour sand silicone', 'dd/mask_flourzone': 'flour sand silicone', mask_treasure: 'buried treasure', 'dd/mask_treasure': 'buried treasure' };
+const KEYWORDS: Record<string, string> = { 'haz:q': 'hazard danger quick sand', 'haz:d': 'hazard danger drum sand worm', mask_flourzone: 'flour sand silicone', 'dd/mask_flourzone': 'flour sand silicone', mask_treasure: 'buried treasure', 'dd/mask_treasure': 'buried treasure', 'polar/mask_cold': 'cold frostbite freezing temperature heat', 'polar/mask_compass': 'compass anomaly anomalies magnetic paracompass', 'polar/mask_treasure': 'buried treasure' };
 const swatch = (id: string) => id.startsWith('haz:') ? `<span class="swatch ${id === 'haz:q' ? 'hq' : 'hd'}"></span>` : `<span class="swatch" style="--c:${SWATCH[id]}"></span>`;
 const QUICK = 'can be fatal', DRUM = 'attracts the worm';
 const FLOUR: [string, string][] = [['Find', 'a cloud of white dust over open sand'], ['Harvest', 'by hand or with a Static Compactor'], ['Use', 'refine into Silicone Blocks in a Chemical Refinery']];
@@ -53,16 +72,54 @@ const ZONE_NOTES: Record<string, [string, string][]> = {
   'dd/mask_flourzone': FLOUR,
   mask_treasure: [['When', 'after a sandstorm passes; storms come every 45-60 min'], FIND, ['Loot', 'tier by area, from 1 in Hagga Basin South to 5 in Sheol'], ['Hotspots', 'weigh about twice the open sand around them']],
   'dd/mask_treasure': [['When', 'after a sandstorm passes; storms come every 55-65 min'], FIND, ['Loot', 'tier 6 in the PvP desert, tier 5 along the Shield Wall']],
+  'polar/mask_cold': [['Effect', 'staying in the cold gives Frostbite: first your suspensor drains faster, then power packs recharge slower, then you lose health'], ['Levels', 'mild in the north, colder toward the ice, harshest on the Ice Cap; Breakers Yard is the mildest place'], ['Warmth', 'heat sources such as campfires, and heated buildings']],
+  'polar/mask_compass': [['Effect', 'the Paracompass malfunctions; only known and specific locations show on it'], ['Shape', 'the 13 anomaly volumes, each 800 m or more across']],
+  'polar/mask_treasure': [['When', 'after a storm passes; storms come every 45-60 min'], FIND],
 };
 const loot = (t: number) => `tier ${t} · 4 resource rolls, ${t === 6 ? '1-3 tier 6 components, 5-15' : '3-9'} Opafire Gems, 33% an item, 5% a jackpot`;
 const pct = (c: number) => `${Math.max(1, Math.round(c * 100))}%`;
+const HIDE = /^(PH_|LOC_DEPRECATED)|DEPRECATED/;
+const sideOf = (q: Quest) => q.v === 'Atreides' || q.v === 'Harkonnen' ? q.v : /Atreides/.test(q.c) ? 'Atreides' : /Harkonnen/.test(q.c) ? 'Harkonnen' : '';
+const SMALL = new Set(['a', 'an', 'and', 'as', 'at', 'by', 'for', 'from', 'in', 'of', 'on', 'or', 'the', 'to', 'with']);
+const tcase = (t: string) => /[a-z]/.test(t) ? t : t.toLowerCase().split(' ').map((w, k) => k && SMALL.has(w) ? w : w.replace(/(^|[-"(])([a-z])/g, (_, a: string, b: string) => a + b.toUpperCase())).join(' ');
+const clean = (t: string) => tcase(t.replace(/^(LOC_|PH_)/, '').replace(/"([^"]+)"/g, '“$1”')).replace(/\b[A-Z][A-Z'’-]+(?:\s+[A-Z][A-Z'’-]*)*\b/g, (m) => m.length < 4 || /^[IVXLC]+$/.test(m) ? m : tcase(m));
+const words = (c: string) => c.replace(/([a-z])([A-Z])/g, (_, a: string, b: string) => `${a} ${b.toLowerCase()}`);
+const nb = (t: string) => t.replace(/ No\. ?(\d)/g, '\u00a0No.\u00a0$1');
+const reEsc = (t: string) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const itemName = (it: CItem) => it.c === 'Schematics' && !/schematic/i.test(it.n) ? `${it.n} schematic` : it.n;
+const LOC = '<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="4.25" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M8 1.5v3M8 11.5v3M1.5 8h3M11.5 8h3" stroke="currentColor" stroke-width="1.3"/></svg>';
+const WHERE: Record<string, string> = { r: 'From the contract menu', u: 'Not in the game files' };
+const CHEV = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6.25 4.5 9.75 8l-3.5 3.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+const XMARK = '<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>';
+const phone = () => window.matchMedia('(max-width: 720px)').matches;
+let fontEpoch = 0;
+document.fonts?.addEventListener?.('loadingdone', () => { fontEpoch++; });
+let kb = 0, visits: Visit[] | null = null;
+export const keyboard = () => kb;
+const vv = window.visualViewport;
+const onKeyboard = () => {
+  const k = vv && phone() && vv.scale < 1.01 ? Math.round(window.innerHeight - vv.height - vv.offsetTop) : 0, v = k > 80 ? k : 0;
+  if (v === kb) return;
+  kb = v;
+  document.documentElement.style.setProperty('--kb', `${v}px`);
+};
+vv?.addEventListener('resize', onKeyboard);
+vv?.addEventListener('scroll', onKeyboard);
 
-const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!);
+export function measureSbw() {
+  const d = document.createElement('div');
+  d.style.cssText = 'position:absolute;visibility:hidden;width:100px;height:50px;overflow:scroll;scrollbar-width:thin';
+  document.body.appendChild(d);
+  document.documentElement.style.setProperty('--sbw', `${d.offsetWidth - d.clientWidth}px`);
+  d.remove();
+}
+
+const esc = (s: string) => s.replace(/’/g, "'").replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!);
 const fmt = (n: number) => n.toLocaleString('en-US');
 
 export const resLabel = (r: Resource) => r.game ?? r.name;
 
-export function initialLayers(w?: string): Set<string> { return new Set(w === 'dd' ? DEFAULT_ON_DD : w === 'om' ? DEFAULT_ON_OM : w === 'arrakeen' || w === 'harko' ? ['vendor', 'quarter', 'house'] : DEFAULT_ON); }
+export function initialLayers(w?: string): Set<string> { return new Set(w === 'dd' ? DEFAULT_ON_DD : w === 'om' ? DEFAULT_ON_OM : w === 'polar' ? DEFAULT_ON_POLAR : w === 'arrakeen' || w === 'harko' ? ['vendor', 'quarter', 'house', 'trainer', 'giver'] : DEFAULT_ON); }
 
 interface Track { counts: Record<string, number>; done: Record<string, boolean>; hist: { id: string; d: number; flip?: boolean }[] }
 
@@ -81,12 +138,26 @@ export class UI {
   private input: HTMLInputElement;
   private tipEl: HTMLElement;
   private labels: HTMLElement[] = [];
+  private flashEl: HTMLElement;
+  private flashAt: [number, number, number, number] | null = null;
+  private flashTimer = 0;
   private mapLabels: HTMLElement[] = [];
   private atlas: string;
   private track = loadTrack();
   private mine: Layer | null = null;
   private cat: Catalog | null = null;
   private sells = new Map<number, string>();
+  private P: Person[] = [];
+  private Q: Quests | null = null;
+  private qWait: Promise<Quests> | null = null;
+  private itemTok = 0;
+  private cardKey = '';
+  private labelBox: [number, number][] | null = null;
+  private labelOrder: number[] | null = null;
+  private labelAt: ([number, number, number] | null)[] | null = null;
+  private gridBox: [number, number][] | null = null;
+  private boxEpoch = -1;
+  private roShape = '';
 
   constructor(private root: HTMLElement, private data: MapData, private hooks: UIHooks) {
     this.atlas = new URL(data.icons.file, document.baseURI).href;
@@ -99,26 +170,30 @@ export class UI {
     for (const ls of byGroup.values()) ls.sort((a, b) => LAYER_ORDER.indexOf(a.id) - LAYER_ORDER.indexOf(b.id));
     const section = (title: string, body: string) => `<section><h2>${title}</h2>${body}</section>`;
     const dd = data.world === 'dd', om = data.world === 'om', hub = data.world === 'arrakeen' || data.world === 'harko', on = initialLayers(data.world);
-    const layerRows = (ls: Layer[]) => ls.map((L) => this.row(`data-layer="${L.id}"`, this.icon(L.icon), L.name, String(L.points.length), on.has(L.id))).join('');
+    const layerRows = (ls: Layer[]) => ls.map((L) => this.row(`data-layer="${L.id}"`, this.icon(L.icon), L.name, fmt(L.points.length), on.has(L.id))).join('');
+    const peopleRows = (ls: Layer[]) => ls.map((L) => `<div class="pgrp"><label class="row exp"><input type="checkbox" data-layer="${L.id}" ${on.has(L.id) ? 'checked' : ''}>${this.icon(L.icon)}<span class="name">${esc(L.name)}</span><span class="count">${fmt(L.points.length)}</span><button class="more" data-more="${L.id}" aria-expanded="false" aria-label="List ${esc(L.name.toLowerCase())}">${CHEV}</button></label><div class="pts" hidden></div></div>`).join('');
     const w0 = data.world ?? 'hagga';
-    const worlds = `<div class="worlds">${[['hagga', 'Hagga Basin'], ['dd', 'Deep Desert'], ['om', 'Overland'], ['arrakeen', 'Arrakeen'], ['harko', 'Harko Village']].map(([k, nm]) => `<button data-world="${k}"${k === w0 ? ' class="on"' : ''}>${nm}</button>`).join('')}</div>`;
-    const layouts = dd && data.layouts ? `<div class="kicker sub">Weekly layout</div><div class="layouts">${data.layouts.map((n) => `<button data-layout="${n}" class="${n === data.layout ? 'on' : ''}${n === data.live ? ' live' : ''}"${n === data.live ? ' title="Live in your game this week"' : ''}>${n + 1}</button>`).join('')}</div>` : '';
-    let html = `<div class="gridlabels"></div><div class="maplabels"></div><aside class="panel"><header><div class="kicker">Dune: Awakening</div>${worlds}${layouts}</header>
-      <div class="search"><input type="search" placeholder="${dd ? 'Search, or sectors to find the layout' : om ? 'Search places' : hub ? 'Search vendors and items' : 'Search places, resources or grid'}" spellcheck="false" autocomplete="off">${om ? '' : '<form class="at"><input name="e" inputmode="decimal" placeholder="East" aria-label="East, metres" autocomplete="off"><input name="s" inputmode="decimal" placeholder="South" aria-label="South, metres" autocomplete="off"><input name="z" inputmode="decimal" placeholder="Height" aria-label="Height, metres; empty follows the ground" autocomplete="off"><button aria-label="Pin this position">Pin</button></form>'}</div><div class="results"></div><div class="scroll">`;
+    const worlds = `<div class="worlds">${[['hagga', 'Hagga Basin'], ['dd', 'Deep Desert'], ['polar', 'Polar Cap'], ['om', 'Overland'], ['arrakeen', 'Arrakeen'], ['harko', 'Harko Village']].map(([k, nm]) => `<button data-world="${k}"${k === w0 ? ' class="on"' : ''}>${nm}</button>`).join('')}</div>`;
+    const layouts = dd && data.layouts ? `<div class="kicker sub lay"><span>Weekly layout</span><button class="why" data-why>How it changes</button></div><div class="layouts">${data.layouts.map((n) => `<button data-layout="${n}" class="${n === data.layout ? 'on' : ''}${n === data.live ? ' live' : n === data.last ? ' last' : ''}"${n === data.live || n === data.last ? ` title="${esc(data.liveNote ?? '')}"` : ''}>${n + 1}</button>`).join('')}</div>` : '';
+    let html = `<div class="gridlabels"></div><div class="maplabels"></div><div class="flash" hidden></div><aside class="panel"><header><div class="kicker">Dune: Awakening</div>${worlds}${layouts}</header>
+      <div class="search"><div class="grab" aria-hidden="true"><i></i></div><input type="search" placeholder="${dd ? 'Search or enter sectors' : om ? 'Search places' : hub ? 'Search NPCs, items, quests' : 'Search places, NPCs, quests'}" spellcheck="false" autocomplete="off" enterkeyhint="search"></div>${om ? '' : '<form class="at"><div class="box"><input name="e" inputmode="decimal" placeholder="East" aria-label="East, metres" autocomplete="off"><input name="s" inputmode="decimal" placeholder="South" aria-label="South, metres" autocomplete="off"><input name="z" inputmode="decimal" placeholder="Height" aria-label="Height, metres; empty follows the ground" autocomplete="off"></div><button aria-label="Pin this position">Pin</button></form>'}<div class="results"></div><div class="scroll">`;
     html += `<section class="mine" hidden><h2>Saved</h2>${this.row('data-layer="mine"', this.icon(data.icons.mark ?? data.icons.pin), 'My markers', '0', true)}</section>`;
-    for (const g of GROUP_ORDER) if (byGroup.has(g)) html += section(g, layerRows(byGroup.get(g)!));
+    const roofs = data.tiles.cut || data.patches?.length ? this.row('data-roofs="1"', '<span class="swatch roofs"></span>', 'Roofs', '', hooks.roofs) : '';
+    const mapRows = (!om && isGridded(data.world) ? this.row('data-grid="1"', '<span class="swatch grid"></span>', 'Grid', '', true) : '') + roofs;
+    if (mapRows) html += section('Map', mapRows);
+    for (const g of GROUP_ORDER) if (byGroup.has(g)) html += section(g, g === 'NPCs' ? peopleRows(byGroup.get(g)!) : layerRows(byGroup.get(g)!));
     if (data.resources.length) html += section('Resources', data.resources.map((r) => this.row(`data-res="${r.id}"`, this.icon(r.icon), resLabel(r), '', false)).join(''));
-    html += `<section class="tracker"><h2><span>10,000 of each</span><span class="tools"><button class="undo" hidden>Undo</button><span class="done"></span></span></h2>${data.tracker.map((t) =>
+    if (!om && !hub && data.tracker.length) html += `<section class="tracker"><h2><span>10,000 of each</span><span class="tools"><button class="undo" hidden>Undo</button><span class="done"></span></span></h2>${data.tracker.map((t) =>
       `<div class="trow" data-id="${t.id}">${this.icon(t.icon)}<span class="name">${esc(t.name)}</span><input class="amt" inputmode="numeric" enterkeyhint="done" aria-label="Add ${esc(t.name)}"><button class="tick" aria-label="${esc(t.name)} done" aria-pressed="false"></button><span class="bar"><i></i></span></div>`).join('')}</section>`;
-    if (!om && !hub) html += section('Zones', [
-      this.row('data-grid="1"', '<span class="swatch grid"></span>', 'Grid', '', true),
-      ...Object.entries(ZONES[dd ? 'dd' : 'hagga'])
-        .filter(([id]) => !id.startsWith('haz:') || !!data.hazards)
-        .map(([id, name]) => this.row(`data-overlay="${id}"`, swatch(id), name, '', ZONE_ON.has(id))),
-    ].join(''));
-    const adv = [...byGroup.entries()].filter(([g]) => !GROUP_ORDER.includes(g)).map(([g, ls]) => section(g, layerRows(ls))).join('');
-    html += `<details class="advanced"><summary>Advanced</summary>${adv}</details></div></aside>
-      <div class="mode"${om || (hub && !data.geo) ? ' hidden' : ''}><div class="seg"><button data-mode="2d" class="on">2D</button><button data-mode="3d">3D</button></div></div>
+    const zones = om || hub ? '' : Object.entries(ZONES[zoneKey(data.world)] ?? {})
+      .filter(([id]) => !id.startsWith('haz:') || !!data.hazards)
+      .map(([id, name]) => this.row(`data-overlay="${id}"`, swatch(id), name, '', ZONE_ON.has(id))).join('');
+    if (zones) html += section('Zones', zones);
+    const advG = [...byGroup.entries()].filter(([g]) => !GROUP_ORDER.includes(g));
+    const adv = advG.length === 1 ? layerRows(advG[0][1]) : advG.map(([g, ls]) => section(g, layerRows(ls))).join('');
+    html += `${adv ? `<details class="advanced"><summary><span>Advanced</span>${CHEV}</summary>${adv}</details>` : ''}</div></aside>
+      <div class="mode"${om || (hub && !data.geo) ? ' hidden' : ''}><div class="seg"><button data-mode="2d" class="on">2D</button><button data-mode="3d">3D</button><button data-fly title="Flight mode · Ctrl+F">Fly</button></div></div>
+      <div class="cross" hidden></div><div class="hint" hidden><b>WASD</b> move<i></i><b>Space</b> up<i></i><b>Ctrl</b> down<i></i><b>Shift</b> faster<i></i><b>Esc</b> exit</div>
       <div class="card" hidden></div><div class="readout"></div><div class="tip" hidden></div>`;
     root.innerHTML = html;
     this.card = root.querySelector('.card')!;
@@ -126,8 +201,13 @@ export class UI {
     this.results = root.querySelector('.results')!;
     this.input = root.querySelector<HTMLInputElement>('.search input')!;
     this.tipEl = root.querySelector('.tip')!;
+    this.flashEl = root.querySelector('.flash')!;
+    const wb = root.querySelector<HTMLElement>('.worlds')!;
+    new ResizeObserver(() => this.fitWorlds(wb)).observe(wb);
+    void document.fonts?.ready.then(() => this.fitWorlds(wb));
     const panel = root.querySelector<HTMLElement>('.panel')!;
-    panel.addEventListener('scroll', () => { if (panel.scrollTop) panel.scrollTop = 0; });
+    panel.addEventListener('scroll', () => panel.classList.toggle('scrolled', panel.scrollTop > 0), { passive: true });
+    this.sheet(panel);
     this.initTracker();
     const gl = root.querySelector('.gridlabels')!;
     const n = om ? 0 : Math.round(MAP_M / SECTOR_M);
@@ -138,32 +218,57 @@ export class UI {
       this.labels.push(el);
     }
     root.querySelectorAll<HTMLButtonElement>('[data-world]').forEach((b) => b.addEventListener('click', () => {
-      if (!b.classList.contains('on')) hooks.world(b.dataset.world as WorldName);
+      if (b.classList.contains('on')) return;
+      root.querySelectorAll('[data-world]').forEach((x) => x.classList.toggle('on', x === b));
+      hooks.world(b.dataset.world as WorldName);
     }));
-    root.querySelectorAll<HTMLButtonElement>('[data-layout]').forEach((b) => b.addEventListener('click', () => {
-      if (!b.classList.contains('on')) hooks.world('dd', +b.dataset.layout!);
+    root.querySelectorAll<HTMLButtonElement>('.layouts [data-layout]').forEach((b) => b.addEventListener('click', () => {
+      if (b.classList.contains('on')) return;
+      root.querySelectorAll('.layouts [data-layout]').forEach((x) => x.classList.toggle('on', x === b));
+      hooks.world('dd', +b.dataset.layout!);
     }));
-    root.querySelectorAll<HTMLInputElement>('input[data-layer]').forEach((el) => el.addEventListener('change', () => hooks.toggleLayer(el.dataset.layer!, el.checked)));
+    root.querySelector('[data-why]')?.addEventListener('click', () => this.showLayouts());
+    root.querySelectorAll<HTMLInputElement>('input[data-layer]').forEach((el) => el.addEventListener('change', () => this.setLayer(el.dataset.layer!, el.checked)));
+    const scroll = root.querySelector<HTMLElement>('.scroll')!;
+    scroll.addEventListener('scroll', () => scroll.classList.toggle('scrolled', scroll.scrollTop > 0), { passive: true });
+    scroll.addEventListener('click', (e) => {
+      const t = (e.target as HTMLElement).closest<HTMLElement>('button');
+      if (!t || !scroll.contains(t)) return;
+      if (t.dataset.more) { e.preventDefault(); this.expand(t); }
+      else if (t.dataset.hit) { e.preventDefault(); panel.classList.remove('tall'); this.act(t.dataset); }
+    });
+    scroll.addEventListener('change', (e) => {
+      const t = e.target as HTMLInputElement;
+      if (t.dataset.pt) { const [id, i] = t.dataset.pt.split('|'); this.setPoint(id, +i, t.checked); }
+    });
     root.querySelectorAll<HTMLInputElement>('input[data-res]').forEach((el) => el.addEventListener('change', () => this.setResource(el.dataset.res!, el.checked)));
     root.querySelectorAll<HTMLInputElement>('input[data-overlay]').forEach((el) => {
       el.addEventListener('change', () => hooks.toggleOverlay(el.dataset.overlay!, el.checked, 0.75));
       if (el.checked) hooks.toggleOverlay(el.dataset.overlay!, true, 0.75);
     });
     root.querySelector<HTMLInputElement>('input[data-grid]')?.addEventListener('change', (e) => hooks.toggleGrid((e.target as HTMLInputElement).checked));
+    root.querySelector<HTMLInputElement>('input[data-roofs]')?.addEventListener('change', (e) => hooks.toggleRoofs((e.target as HTMLInputElement).checked));
     const ml = root.querySelector('.maplabels')!;
     ml.classList.toggle('om', data.world === 'om');
     for (const l of data.labels ?? []) {
       const el = document.createElement('span');
-      el.textContent = l.text;
+      el.textContent = l.text.replace(/’/g, "'");
       if (l.big) el.className = 'big';
       ml.appendChild(el);
       this.mapLabels.push(el);
     }
     root.querySelectorAll<HTMLButtonElement>('[data-mode]').forEach((b) => b.addEventListener('click', () => {
-      root.querySelectorAll('[data-mode]').forEach((x) => x.classList.toggle('on', x === b));
+      this.setMode(b.dataset.mode as '2d' | '3d');
       hooks.mode(b.dataset.mode as '2d' | '3d');
     }));
+    root.querySelector<HTMLButtonElement>('[data-fly]')?.addEventListener('click', () => hooks.fly());
     this.input.addEventListener('input', () => this.search(this.input.value));
+    this.input.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape') return;
+      e.stopPropagation();
+      if (this.input.value) { this.input.value = ''; this.search(''); } else this.input.blur();
+    });
+    this.input.addEventListener('focus', () => { if (phone()) { panel.classList.add('tall'); panel.scrollTop = 0; } });
     const at = root.querySelector<HTMLFormElement>('form.at');
     at?.addEventListener('submit', (e) => {
       e.preventDefault();
@@ -177,22 +282,198 @@ export class UI {
     this.results.addEventListener('click', (e) => {
       const t = (e.target as HTMLElement).closest<HTMLElement>('button');
       if (!t) return;
-      this.act(t.dataset);
+      const d = { ...t.dataset };
+      panel.classList.remove('tall');
       this.input.value = '';
       this.search('');
+      this.input.blur();
+      this.act(d);
     });
     this.card.addEventListener('click', (e) => {
-      const t = (e.target as HTMLElement).closest<HTMLElement>('button');
+      const t = (e.target as HTMLElement).closest<HTMLElement>('button, a');
       if (!t) return;
+      if (t.tagName === 'A') e.preventDefault();
       if (t.classList.contains('x')) this.hooks.clear();
       else if (t.dataset.save !== undefined) this.saveFromCard(+t.dataset.save);
       else if (t.dataset.del !== undefined) this.hooks.deleteMark(+t.dataset.del);
+      else if (t.dataset.log !== undefined) this.card.querySelector<HTMLInputElement>('input[type=file]')?.click();
       else this.act(t.dataset);
+    });
+    this.card.addEventListener('change', (e) => {
+      const t = e.target as HTMLInputElement;
+      if (t.type === 'file' && t.files?.[0]) void this.gameLog(t.files[0]);
     });
     this.card.addEventListener('keydown', (e) => {
       const t = e.target as HTMLElement;
       if (e.key === 'Enter' && t.matches('.act input')) { e.preventDefault(); this.saveFromCard(+(t.dataset.i ?? -1)); }
     });
+  }
+
+  private fitWorlds(box: HTMLElement) {
+    if (!box.isConnected) return;
+    const m = [0, 0, 0], r = document.createRange(), cs = getComputedStyle(box);
+    box.querySelectorAll('button').forEach((b, i) => { r.selectNodeContents(b); m[i % 3] = Math.max(m[i % 3], r.getBoundingClientRect().width); });
+    const inner = box.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight) - 2 * parseFloat(cs.columnGap), p = (inner - m[0] - m[1] - m[2]) / 6;
+    if (!(p >= 2)) { box.style.gridTemplateColumns = ''; return; }
+    const a = Math.round(m[0] + 2 * p), b = Math.round(m[1] + 2 * p);
+    box.style.gridTemplateColumns = `${a}px ${b}px ${Math.round(inner) - a - b}px`;
+  }
+
+  setMode(m: '2d' | '3d') {
+    this.root.querySelectorAll<HTMLElement>('[data-mode]').forEach((x) => x.classList.toggle('on', x.dataset.mode === m));
+  }
+
+  state(): UIState {
+    const panel = this.root.querySelector<HTMLElement>('.panel')!, scroll = this.root.querySelector<HTMLElement>('.scroll')!;
+    return {
+      zones: [...this.root.querySelectorAll<HTMLInputElement>('input[data-overlay]')].filter((el) => el.checked).map((el) => el.dataset.overlay!),
+      grid: this.root.querySelector<HTMLInputElement>('input[data-grid]')?.checked,
+      scroll: [panel.scrollTop, scroll.scrollTop],
+      card: this.card.hidden ? '' : this.cardKey,
+      q: this.input.value,
+    };
+  }
+
+  apply(layers: Set<string> | null, s: UIState) {
+    if (layers) {
+      this.root.querySelectorAll<HTMLInputElement>('input[data-layer]').forEach((el) => { const id = el.dataset.layer!; if (el.checked !== layers.has(id)) this.setLayer(id, layers.has(id)); });
+      for (const r of this.data.resources) {
+        const box = this.root.querySelector<HTMLInputElement>(`input[data-res="${r.id}"]`), on = layers.has(`res:${r.id}`);
+        if (box && box.checked !== on) this.setResource(r.id, on);
+      }
+    }
+    if (s.zones) this.root.querySelectorAll<HTMLInputElement>('input[data-overlay]').forEach((el) => {
+      const on = s.zones!.includes(el.dataset.overlay!);
+      if (el.checked !== on) { el.checked = on; this.hooks.toggleOverlay(el.dataset.overlay!, on, 0.75); }
+    });
+    const g = this.root.querySelector<HTMLInputElement>('input[data-grid]');
+    if (g && s.grid !== undefined && g.checked !== s.grid) { g.checked = s.grid; this.hooks.toggleGrid(s.grid); }
+    if (s.q) { this.input.value = s.q; this.search(s.q); }
+    if (s.card === 'layouts' && this.data.world === 'dd') this.showLayouts();
+    if (s.scroll) {
+      this.root.querySelector<HTMLElement>('.panel')!.scrollTop = s.scroll[0];
+      this.root.querySelector<HTMLElement>('.scroll')!.scrollTop = s.scroll[1];
+    }
+  }
+
+  private sheet(panel: HTMLElement) {
+    const g = panel.querySelector<HTMLElement>('.grab');
+    if (!g) return;
+    const px = (h: string) => { const d = document.createElement('div'); d.style.cssText = `position:fixed;visibility:hidden;height:${h}`; document.body.appendChild(d); const v = d.getBoundingClientRect().height; d.remove(); return v; };
+    let y0 = NaN, h0 = 0, lo = 0, hi = 0, moved = false;
+    g.addEventListener('pointerdown', (e) => {
+      y0 = e.clientY; moved = false;
+      h0 = panel.getBoundingClientRect().height;
+      hi = px('var(--tallh)');
+      lo = Math.min(panel.scrollHeight, px('calc(44dvh - var(--kb))'));
+      g.setPointerCapture(e.pointerId);
+    });
+    g.addEventListener('pointermove', (e) => {
+      if (Number.isNaN(y0)) return;
+      const dy = e.clientY - y0;
+      if (!moved && Math.abs(dy) < 8) return;
+      moved = true;
+      panel.classList.add('drag');
+      panel.style.minHeight = panel.style.maxHeight = `${Math.round(Math.min(Math.max(h0 - dy, Math.min(lo, 120)), hi))}px`;
+    });
+    const end = (e: PointerEvent, cancel: boolean) => {
+      if (Number.isNaN(y0)) return;
+      const h = h0 - (e.clientY - y0);
+      y0 = NaN;
+      panel.classList.remove('drag');
+      if (!cancel) panel.classList.toggle('tall', moved ? h > (lo + hi) / 2 : !panel.classList.contains('tall'));
+      panel.style.minHeight = panel.style.maxHeight = '';
+    };
+    g.addEventListener('pointerup', (e) => end(e, false));
+    g.addEventListener('pointercancel', (e) => end(e, true));
+  }
+
+  flying(on: boolean) {
+    this.root.querySelector('[data-fly]')?.classList.toggle('on', on);
+    this.root.querySelectorAll<HTMLElement>('[data-mode]').forEach((x) => x.classList.toggle('dim', on));
+    const cross = this.root.querySelector<HTMLElement>('.cross')!, hint = this.root.querySelector<HTMLElement>('.hint')!;
+    cross.hidden = !on;
+    hint.hidden = true;
+    if (on) {
+      void hint.offsetWidth;
+      hint.hidden = false;
+      const ox = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--ox')) || 0;
+      hint.style.left = `${Math.round(window.innerWidth / 2 + ox - hint.offsetWidth / 2)}px`;
+    }
+    this.tip(null);
+  }
+
+  showLayouts() {
+    const L = (k: string, v: string) => `<dt>${k}</dt><dd>${v}</dd>`, ex = this.example(), seen = this.seenText();
+    const lines = [
+      L('Layouts', '12 have in-game maps, all shown here; the files hold 5 more without one'),
+      L('Fixed', 'Rows A and B, the Shield Wall, are the same in every layout'),
+      L('Change', 'Each week the Coriolis storm brings a new layout and clears your discovered map'),
+      L('Order', "Chosen by Funcom's servers; it is not in the game files, so it can't be read ahead"),
+      ...(seen ? [L('Seen', esc(seen))] : []),
+      L('Find it', `Type the sectors of a testing station, wreck or cave from your in-game map${ex ? `, like <a href="#" class="link il" data-try="${ex}">${ex}</a>` : ''}`),
+      L('Exact', 'After you leave the Deep Desert, read your game log: one layout matches every block in it; the file stays on your computer'),
+    ];
+    const tail = `<code class="path">%LOCALAPPDATA%\\<wbr>DuneSandbox\\<wbr>Saved\\<wbr>Logs\\<wbr>DuneSandbox.log</code><div class="act"><button data-log>Read game log</button><input type="file" accept=".log,.txt,text/plain" hidden></div><div class="logres" aria-live="polite"></div>`;
+    this.open('<svg class="ico" viewBox="0 0 22 22" aria-hidden="true"><path d="M4 4h6v6H4zM12 4h6v6h-6zM4 12h6v6H4zM12 12h6v6h-6z" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>', 'Weekly layout', 'Deep Desert', lines, '', tail, 'layouts');
+    if (visits) this.renderLog(visits);
+  }
+
+  private seenText() {
+    const s = this.data.seen ?? [], c = s.filter((x) => x[2] !== 'log'), log = s.filter((x) => x[2] === 'log').pop();
+    const d = (t: number, y: boolean) => (y ? day(t) : day(t).replace(/ \d{4}$/, ''));
+    let out = c.length ? `On Corrin, ${c.map(([l, t, how], k) => `layout ${l + 1} ${how} ${d(t, k === c.length - 1)}`).join(', then ')}` : '';
+    const steps = c.slice(1).map((x, k) => (x[0] - c[k][0] + 12) % 12);
+    if (steps.length && steps.every((v) => v === 1)) out += `: ${steps.length === 1 ? 'one step' : 'one step each time'} so far, not a confirmed rule`;
+    if (log) out += `${out ? '. ' : ''}Your game log: layout ${log[0] + 1} on ${day(log[1])}`;
+    return out;
+  }
+
+  private example() {
+    const idx = this.data.index, kinds = ['ecolab', 'wreck', 'cave'];
+    const me = idx ? Object.entries(idx).find(([n]) => +n === this.data.layout)?.[1] : undefined;
+    if (!idx || !me) return '';
+    const secs = [...new Set(kinds.flatMap((k) => me[k] ?? []))].filter((s) => /^[C-I][1-9]$/.test(s));
+    const hits = (want: string[]) => Object.values(idx).filter((t) => want.every((s) => kinds.some((k) => t[k]?.includes(s)))).length;
+    for (const a of secs) if (hits([a]) === 1) return a;
+    for (let i = 0; i < secs.length; i++) for (let j = i + 1; j < secs.length; j++) if (hits([secs[i], secs[j]]) === 1) return `${secs[i]} ${secs[j]}`;
+    return '';
+  }
+
+  dropLog(f: File) {
+    if (!this.card.querySelector('.logres') || this.card.hidden) this.showLayouts();
+    void this.gameLog(f);
+  }
+
+  private async gameLog(f: File) {
+    const out = this.card.querySelector<HTMLElement>('.logres');
+    if (!out) return;
+    out.textContent = 'Reading\u2026';
+    let vs;
+    try { vs = await readLog(f); } catch { out.textContent = 'This file could not be read.'; return; }
+    if (!vs.length) { out.textContent = 'No Deep Desert visit in this log. The game writes one when you leave the Deep Desert. Each game start begins a new log; older ones stay in the same folder as DuneSandbox-backup files.'; return; }
+    visits = vs;
+    this.renderLog(vs);
+  }
+
+  private renderLog(vs: Visit[]) {
+    const out = this.card.querySelector<HTMLElement>('.logres');
+    if (!out) return;
+    out.innerHTML = vs.slice(0, 3).map((v) => {
+      const when = Number.isFinite(v.t) ? `${day(v.t)}, ${clock(v.t)} UTC` : 'time not in the log';
+      if (!v.exact) return `<p>${when}: no layout matches all ${fmt(v.n)} blocks (closest: layout ${v.best + 1}, ${fmt(v.same)}). The game may have changed since this map was made.</p>`;
+      const go = v.best === this.data.layout ? '' : `<button class="link" data-layout="${v.best}">Show layout ${v.best + 1}</button>`;
+      return `<p><b>Layout ${v.best + 1}</b> · all ${fmt(v.n)} blocks match, the next best ${fmt(v.next)} · ${when}${go}</p>`;
+    }).join('');
+    const top = vs[0];
+    if (top.exact && Number.isFinite(top.t)) {
+      saveSeen(top.best, top.t);
+      this.root.querySelectorAll<HTMLElement>('.layouts [data-layout]').forEach((b) => {
+        const on = +b.dataset.layout! === top.best;
+        b.classList.toggle('live', on);
+        if (on) b.title = `In your game log, ${day(top.t)}`; else b.removeAttribute('title');
+      });
+    }
   }
 
   private saveFromCard(i: number) {
@@ -206,27 +487,31 @@ export class UI {
     this.cat = c;
     const by = new Map<number, Map<string, number>>();
     for (const it of c.items) for (const j of it.s ?? []) { const m = by.get(j) ?? new Map<string, number>(); m.set(it.c, (m.get(it.c) ?? 0) + 1); by.set(j, m); }
-    for (const [j, m] of by) this.sells.set(j, [...m].sort((a, b) => b[1] - a[1])[0][0].replace(/([a-z])([A-Z])/g, '$1 $2').replace(/ (\w)/g, (_, ch: string) => ' ' + ch.toLowerCase()));
+    for (const [j, m] of by) this.sells.set(j, words([...m].sort((a, b) => b[1] - a[1])[0][0]));
+    const L = this.layer('vendor');
+    if (L) this.root.querySelectorAll<HTMLElement>('.pts .row.pt').forEach((r) => {
+      const [id, i] = r.querySelector<HTMLInputElement>('input')!.dataset.pt!.split('|');
+      if (id === 'vendor') r.querySelector('.sub')!.textContent = this.where(L, L.points[+i]);
+    });
+    this.root.querySelectorAll<HTMLElement>('.pts').forEach((b) => b.classList.toggle('two', [...b.querySelectorAll('.sub')].some((s) => !!s.textContent)));
+  }
+
+  setPeople(P: Person[]) { this.P = P; }
+
+  showPerson(i: number) {
+    const e = this.P[i];
+    if (!e) return;
+    const geo = e.w === 'hagga' ? HAGGA : e.w === 'polar' ? POLAR : e.w === 'dd' ? DEEP : null;
+    const lines = [`<dt>Where</dt><dd>${esc([WORLD_NAME[e.w] ?? e.w, e.at ?? (geo ? gridRef(e.x, e.y, geo) : '')].filter(Boolean).join(' · '))}</dd>`];
+    if (e.f) lines.push(`<dt>Faction</dt><dd>${esc(e.f)}</dd>`);
+    if (e.st) lines.push('<dt>Appears</dt><dd>Only while a quest needs them here</dd>');
+    if (e.qs?.length) lines.push(`<dt>Quests</dt><dd>${e.qs.map((t) => `<button class="link" data-qt="${esc(t)}" data-who="${esc(e.n)}">${esc(clean(t))}</button>`).join('')}</dd>`);
+    this.open(this.icon(e.i, 22), e.n, e.r, lines);
   }
 
   private place(e: CNpc) {
-    const w = { hagga: 'Hagga Basin', arrakeen: 'Arrakeen', harko: 'Harko Village', dd: 'Deep Desert' }[e.w] ?? e.w;
-    return e.at ?? (e.w === 'hagga' ? gridRef(e.x, e.y, HAGGA) : w);
-  }
-
-  npcTitle(e: CNpc): [string, string] {
-    const role = e.h ? `${e.r}, ${e.h}` : e.r;
-    return [e.h && e.n === 'Landsraad Representative' ? `${e.h} representative` : e.n, [role, this.place(e)].join(' · ')];
-  }
-
-  showNpc(i: number, here: boolean) {
-    const c = this.cat, e = c?.npcs[i];
-    if (!c || !e) return;
-    const [title, meta] = this.npcTitle(e);
-    const lines = here ? this.coords(e.x, e.y, e.z, e.z) : [`<dt>Where</dt><dd>${esc(this.place(e))}</dd>`];
-    const n = e.v ? c.items.filter((it) => it.s?.includes(i)).length : 0;
-    if (n) lines.push(`<dt>Sells</dt><dd>${n} item${n === 1 ? '' : 's'}</dd>`);
-    this.open(this.icon(e.i, 22), title, meta, lines);
+    const w = WORLD_NAME[e.w] ?? e.w;
+    return e.at && !/representative$/i.test(e.at) ? e.at : e.w === 'hagga' ? gridRef(e.x, e.y, HAGGA) : e.w === 'polar' ? gridRef(e.x, e.y, POLAR) : w;
   }
 
   private showItem(k: number) {
@@ -234,10 +519,21 @@ export class UI {
     if (!c || !it) return;
     const who = (it.s ?? []).map((j) => {
       const e = c.npcs[j];
-      return `<button class="link" data-npc="${j}">${esc(e.n)} · ${esc(this.place(e))}</button>`;
+      return `<button class="link" data-npc="${j}">${esc(e.n)} · ${esc(nb(this.place(e)))}</button>`;
     });
-    const lines = [`<dt>Sold by</dt><dd>${who.length ? who.join('') : 'No vendor on these maps sells it'}</dd>`];
-    this.open(this.icon(c.icon, 22), it.n, it.c, lines);
+    const low = it.n.toLowerCase(), res = this.data.resources.find((r) => resLabel(r).toLowerCase() === low || r.name.toLowerCase() === low);
+    const tok = ++this.itemTok;
+    const show = (Q: Quests | null) => {
+      if (tok !== this.itemTok) return;
+      const from = (Q?.q ?? []).map((q, i) => [q, i] as const).filter(([q]) => !HIDE.test(q.t) && (q.ri ? q.ri.includes(it.id) : !!q.rw?.includes(it.n)));
+      const lines: string[] = [];
+      if (res) { const n = res.nodes[0] + res.nodes[1]; lines.push(`<dt>Found</dt><dd><button class="link" data-res="${res.id}">${n ? `${fmt(n)} spots on this map` : 'Show on this map'}</button></dd>`); }
+      if (who.length) lines.push(`<dt>Sold by</dt><dd>${who.join('')}</dd>`);
+      if (from.length) lines.push(`<dt>Reward from</dt><dd>${from.map(([q, i]) => `<button class="link" data-quest="${i}">${esc([clean(q.t), q.v, q.g].filter(Boolean).filter((x, k, a) => a.indexOf(x) === k).join(' · '))}</button>`).join('')}</dd>`);
+      if (!lines.length) lines.push(`<dt>Source</dt><dd>${Q ? 'Not sold by a vendor or given by a quest' : 'Not sold by a vendor'}</dd>`);
+      this.open(this.icon(c.icon, 22), itemName(it), words(it.c), lines);
+    };
+    void this.quests().then(show, () => show(null));
   }
 
   setMine(L: Layer) {
@@ -256,8 +552,8 @@ export class UI {
   private initTracker() {
     const T = this.track, names = new Map(this.data.tracker.map((t) => [t.id, t.name]));
     const rows = [...this.root.querySelectorAll<HTMLElement>('.trow')];
-    const done = this.root.querySelector<HTMLElement>('.tracker .done')!;
-    const undo = this.root.querySelector<HTMLButtonElement>('.tracker .undo')!;
+    const done = this.root.querySelector<HTMLElement>('.tracker .done'), undo = this.root.querySelector<HTMLButtonElement>('.tracker .undo');
+    if (!done || !undo) return;
     const save = () => { try { localStorage.setItem(TRACK_KEY, JSON.stringify({ v: 2, counts: T.counts, done: T.done, hist: T.hist.slice(-50) })); } catch { /* storage blocked */ } };
     const paint = () => {
       let n = 0;
@@ -334,84 +630,333 @@ export class UI {
     const box = this.root.querySelector<HTMLInputElement>(`input[data-layer="${id}"]`);
     if (box) box.checked = on;
     this.hooks.toggleLayer(id, on);
+    const L = this.layer(id);
+    if (L?.people) { L.off = undefined; this.hooks.points(id); this.syncPts(id); }
+  }
+
+  private layer(id: string) { return this.data.layers.find((l) => l.id === id); }
+
+  private expand(b: HTMLElement) {
+    const L = this.layer(b.dataset.more!), box = b.closest('.pgrp')?.querySelector<HTMLElement>('.pts');
+    if (!L || !box) return;
+    const open = b.getAttribute('aria-expanded') !== 'true';
+    if (open && !box.childElementCount) {
+      const bare = L.points.every((p) => (p.icon ?? L.icon) === L.icon), subs = L.points.map((p) => this.where(L, p));
+      box.classList.toggle('two', subs.some(Boolean));
+      box.innerHTML = L.points.map((p, i) => {
+        const nm = (p.name ?? SINGULAR[L.id] ?? L.name).replace(L.id === 'house' ? / representative$/i : /$^/, '');
+        return `<label class="row pt"><input type="checkbox" data-pt="${L.id}|${i}">${bare ? '<span class="ico"></span>' : this.icon(p.icon ?? L.icon, 16)}<span class="name">${esc(nb(nm))}</span><span class="sub">${esc(nb(subs[i]))}</span><button class="loc" data-hit="${L.id}|${i}" title="Show on the map" aria-label="Show ${esc(nm)} on the map">${LOC}</button></label>`;
+      }).join('');
+      this.syncPts(L.id);
+    }
+    b.setAttribute('aria-expanded', String(open));
+    box.hidden = !open;
+  }
+
+  private setPoint(id: string, i: number, on: boolean) {
+    const L = this.layer(id), box = this.root.querySelector<HTMLInputElement>(`input[data-layer="${id}"]`);
+    if (!L || !box) return;
+    if (on) {
+      if (!box.checked) { L.off = new Set(L.points.keys()); box.checked = true; this.hooks.toggleLayer(id, true); }
+      L.off?.delete(i);
+    } else {
+      if (!box.checked) return;
+      (L.off ??= new Set()).add(i);
+      if (L.off.size >= L.points.length) { L.off = undefined; box.checked = false; this.hooks.toggleLayer(id, false); }
+    }
+    if (L.off && !L.off.size) L.off = undefined;
+    this.hooks.points(id);
+    this.syncPts(id);
+  }
+
+  showPoint(id: string, i: number) {
+    const L = this.layer(id);
+    if (!L?.people) { this.setLayer(id, true); return; }
+    this.setPoint(id, i, true);
+  }
+
+  private syncPts(id: string) {
+    const L = this.layer(id), box = this.root.querySelector<HTMLInputElement>(`input[data-layer="${id}"]`);
+    if (!L || !box) return;
+    const n = L.points.length, shown = box.checked ? n - (L.off?.size ?? 0) : 0;
+    const row = box.closest<HTMLElement>('.row')!;
+    row.querySelector('.count')!.textContent = box.checked && shown < n ? `${fmt(shown)} of ${fmt(n)}` : fmt(n);
+    row.closest('.pgrp')?.querySelectorAll<HTMLInputElement>('input[data-pt]').forEach((el) => {
+      el.checked = box.checked && !L.off?.has(+el.dataset.pt!.split('|')[1]);
+    });
+  }
+
+  private hub() { return this.data.world === 'arrakeen' || this.data.world === 'harko'; }
+
+  private roleOf(L: Layer, p: Point) {
+    const w = p.who ?? [];
+    if (w.length === 1) { const e = this.P[w[0]]; if (e) return e.st ? `${e.r}, during a quest` : e.r; }
+    if (w.length > 1 && L.id === 'house') return 'House representatives';
+    if (!w.length && L.id === 'trainer') {
+      const i = p.icon ?? L.icon, key = Object.entries(this.data.icons.keys ?? {}).find(([, v]) => v === i)?.[0];
+      if (key && SCHOOL[key]) return SCHOOL[key];
+    }
+    return SINGULAR[L.id] ?? L.name;
+  }
+
+  private where(L: Layer, p: Point) {
+    const at = this.at(L, p), r = this.ref(p.x, p.y);
+    if (at === r || !p.name) return at;
+    const twins = L.points.filter((o) => o.name === p.name && this.at(L, o) === at);
+    return twins.length < 2 ? at : [at, this.hub() ? this.side(p, twins) ?? r : r].filter(Boolean).join(' · ');
+  }
+
+  private side(p: Point, ps: Point[]) {
+    const cx = ps.reduce((s, o) => s + o.x, 0) / ps.length, cy = ps.reduce((s, o) => s + o.y, 0) / ps.length;
+    const word = (o: Point) => ['north', 'north-east', 'east', 'south-east', 'south', 'south-west', 'west', 'north-west'][((Math.round(Math.atan2(o.x - cx, cy - o.y) / (Math.PI / 4)) % 8) + 8) % 8];
+    const w = word(p);
+    return ps.filter((o) => word(o) === w).length > 1 ? null : w;
+  }
+
+  private at(L: Layer, p: Point) {
+    if (this.hub()) {
+      const j = p.who?.find((k) => this.sells.has(k)), n = p.quests?.length ?? 0;
+      if (L.id === 'questnpc') return clean(p.quests?.[0] ?? '');
+      if (L.id === 'trainer') return this.roleOf(L, p).replace(/ trainer$/, '');
+      if (j !== undefined) return this.sells.get(j)!;
+      return p.faction ?? (n ? `${n} ${n === 1 ? 'quest' : 'quests'}` : '');
+    }
+    return p.region ?? (isGridded(this.data.world) ? gridRef(p.x, p.y) : '');
   }
 
   private act(d: DOMStringMap) {
     if (d.hit) { const [layer, idx] = d.hit.split('|'); this.hooks.select(layer, +idx, true); }
     else if (d.res) { this.setResource(d.res, true); const r = this.data.resources.find((x) => x.id === d.res)!; if (r.spots.length) this.hooks.select(`res:${r.id}`, 0, true); }
-    else if (d.layer) this.setLayer(d.layer, true);
+    else if (d.layer) { this.setLayer(d.layer, true); this.hooks.fit(d.layer); }
     else if (d.zone) this.showZone(d.zone);
-    else if (d.go) { const [x, y] = d.go.split(',').map(Number); this.hooks.pin(x, y, true); }
+    else if (d.go) { const [x, y, s] = d.go.split(',').map(Number); this.hooks.pin(x, y, true, undefined, s ? sectorBox(x, y) : undefined); }
+    else if (d.try) { this.input.value = d.try; this.search(d.try); if (!phone()) this.input.focus(); }
     else if (d.layout) this.hooks.world('dd', +d.layout);
     else if (d.item) this.showItem(+d.item);
     else if (d.npc) this.hooks.npc(+d.npc);
     else if (d.goto) { const [w, layer, sub, region] = d.goto.split('|'); this.hooks.goto(w as WorldName, layer, sub, region || undefined); }
+    else if (d.quest) {
+      const [qi, si] = d.quest.split('|').map(Number);
+      void this.quests().then((Q) => {
+        const pi = si === undefined ? undefined : Q.q[qi]?.s[si]?.[2][0];
+        if (pi !== undefined) this.hooks.place(pi, qi, si);
+        else { this.hooks.unmark(); this.showQuest(qi, si ?? -1); }
+      }, () => {});
+    }
+    else if (d.place) { const [pi, qi, si] = d.place.split('|').map(Number); this.hooks.place(pi, qi, si); }
+    else if (d.qt) {
+      const t = d.qt, who = d.who ?? '';
+      void this.quests().then((Q) => {
+        const all = Q.q.map((q, i) => [q, i] as const).filter(([q]) => q.t === t);
+        const hit = all.find(([q]) => q.g === who) ?? all[0];
+        if (hit) { this.hooks.unmark(); this.showQuest(hit[1]); }
+      }, () => {});
+    }
   }
 
-  private search(q: string) {
-    q = q.trim().toLowerCase();
+  quests(): Promise<Quests> {
+    if (this.Q) return Promise.resolve(this.Q);
+    return (this.qWait ??= this.hooks.quests().then((Q) => { this.Q = Q; return Q; }, (e) => { this.qWait = null; throw e; }));
+  }
+
+  private refOf(w: string, x: number, y: number) {
+    const geo = w === 'hagga' ? HAGGA : w === 'polar' ? POLAR : w === 'dd' ? DEEP : null;
+    return geo ? gridRef(x, y, geo) : `E ${Math.round(x)} · S ${Math.round(y)}`;
+  }
+
+  private placeText(r: QPlace) {
+    const [w, x, y, , label, , , note] = r;
+    return nb(note ? `${note} entrance` : label || this.refOf(w, x, y));
+  }
+
+  private places(ps: number[], qi: number, s: number, si: number, pi: number, multi = false) {
+    const Q = this.Q!, here = this.data.world ?? 'hagga';
+    const rows = ps.map((p) => ({ p, r: Q.p[p], t: this.placeText(Q.p[p]) }));
+    const base = rows.map((o) => o.t);
+    rows.forEach((o, k) => {
+      const same = rows.filter((b, j) => j !== k && b.r[0] === o.r[0] && base[j] === base[k]);
+      const c = o.r[8];
+      if (same.length) o.t += ` · ${c && !same.some((b) => b.r[8] === c) ? c : this.refOf(o.r[0], o.r[1], o.r[2])}`;
+      if (o.r[0] === 'dd' && o.r[6] !== null) o.t += `, layout ${o.r[6] + 1}`;
+      if (o.r[5] & 2) o.t += ' (likely)';
+      if (o.r[5] & 1) o.t += ' (off by default)';
+    });
+    const btn = (o: (typeof rows)[number]) => `<button class="link${o.p === pi && s === si ? ' on' : ''}" data-place="${o.p}|${qi}|${s}">${esc(o.t)}</button>`;
+    return [...new Set(rows.map((o) => o.r[0]))].map((w) => {
+      const own = rows.filter((o) => o.r[0] === w);
+      return `<span class="grp">${multi || w !== here ? `<span class="in">${esc(WORLD_NAME[w] ?? w)}</span>` : ''}${own.map(btn).join('')}</span>`;
+    }).join('');
+  }
+
+  private questAt(name: string, side = '') {
+    const Q = this.Q;
+    if (!Q) return -1;
+    const norm = (t: string) => t.toLowerCase().replace(/’/g, "'").replace(/&amp;/g, '&');
+    const n = norm(name), by = (t: string) => {
+      const all = Q.q.flatMap((x, i) => !HIDE.test(x.t) && norm(x.t) === t ? [i] : []);
+      return all.find((i) => side && Q.q[i].v === side) ?? all[0] ?? -1;
+    };
+    const i = by(n);
+    return i >= 0 ? i : by(n.split(': ').pop()!);
+  }
+
+  private stepTitle(t: string, side = '') {
+    return nb(esc(clean(t)).replace(/&quot;([^&]+?)&quot;|“([^”]+)”/g, (_m, a?: string, b?: string) => {
+      const name = a ?? b ?? '', j = this.questAt(name, side);
+      return j >= 0 ? `“<a href="#" class="link il" data-quest="${j}">${name}</a>”` : `“${name}”`;
+    }));
+  }
+
+  showQuest(qi: number, si = -1, pi = -1) {
+    const Q = this.Q, q: Quest | undefined = Q?.q[qi];
+    if (!Q || !q) return;
+    const worlds = new Set([...q.gp, ...(q.ep ?? []), ...q.s.flatMap((x) => x[2])].map((p) => Q.p[p][0])), multi = worlds.size > 1;
+    const lines: string[] = [];
+    if (q.k === 'j') {
+      if (q.gp.length || q.g) lines.push(`<dt>Starts</dt><dd class="pls">${q.gp.length ? this.places(q.gp, qi, -1, si, pi, multi) : esc(q.g)}</dd>`);
+    } else {
+      const named = !!q.g && q.gp.some((p) => Q.p[p][4] === q.g);
+      if (q.g && !named) {
+        const j = this.P.findIndex((e) => e.n === q.g);
+        lines.push(`<dt>Giver</dt><dd>${j >= 0 ? `<button class="link" data-npc="${j}">${esc(q.g)}</button>` : esc(q.g)}</dd>`);
+      }
+      if (q.gp.length) lines.push(`<dt>${named ? 'Giver' : 'Offered at'}</dt><dd class="pls">${this.places(q.gp, qi, -1, si, pi, multi)}</dd>`);
+    }
+    if (q.ep?.length) lines.push(`<dt>Ends</dt><dd class="pls">${this.places(q.ep, qi, -2, si, pi, multi)}</dd>`);
+    if (q.rw?.length) lines.push(`<dt>Rewards</dt><dd>${q.rw.map(esc).join(', ')}</dd>`);
+    const runs: { s: QStep; ks: number[] }[] = [];
+    q.s.forEach((x, k) => {
+      const m = runs[runs.length - 1];
+      if (m && m.s[0] === x[0] && m.s[1] === x[1] && m.s[3] === x[3] && m.s[4] === x[4] && m.s[2].join() === x[2].join()) m.ks.push(k);
+      else runs.push({ s: x, ks: [k] });
+    });
+    const steps = runs.map(({ s: x, ks }, m) => {
+      const [d, title, ps, w, note] = x;
+      const head = !ps.length && !w && (runs[m + 1]?.s[0] ?? -1) > d;
+      const on = ks.includes(si), k = on ? si : ks[0];
+      const where = ps.length ? `<span class="pl">${ps.length > 1 ? '<span class="or">One of</span>' : ''}${this.places(ps, qi, k, si, pi, multi)}</span>`
+        : w === 'n' ? `<span class="wh">Somewhere in ${esc(note.split(', ').map((y) => WORLD_NAME[y] ?? y).join(' or '))}</span>` : WHERE[w] ? `<span class="wh">${WHERE[w]}</span>` : '';
+      return `<li class="${head ? 'h' : ''}${on ? ' on' : ''}" style="--d:${d}"><span class="t">${this.stepTitle(title, sideOf(q))}</span>${ks.length > 1 ? `<span class="n">× ${ks.length}</span>` : ''}${where}</li>`;
+    }).join('');
+    const lead = q.d ? `<div class="lead"><p>${esc(q.d)}</p></div>` : '';
+    this.open(this.icon(q.k === 'j' ? 72 : 18, 22), clean(q.t), [words(q.c), q.v === sideOf(q) && !q.c.includes(q.v) ? q.v : '', q.g].filter(Boolean).join(' · '), lines, lead, steps ? `<ol class="steps">${steps}</ol>` : '', `q${qi}`);
+    if (si >= 0) this.card.querySelector('.steps li.on')?.scrollIntoView({ block: 'nearest' });
+  }
+
+  private search(raw: string) {
+    const q = raw.trim().toLowerCase().replace(/’/g, "'");
     if (q.length < 2) { this.results.innerHTML = ''; return; }
-    const out: string[] = [];
-    const btn = (data: string, icon: string, name: string, meta: string) =>
-      `<button ${data}>${icon}<span class="name">${esc(name)}</span><span class="count">${esc(meta)}</span></button>`;
-    const gridded = !this.data.world || this.data.world === 'dd';
+    const hits: { html: string; key: string; rank: number; tier: number; n: number }[] = [];
+    const add = (rank: number | null, tier: number, data: string, icon: string, name: string, meta: string) => {
+      if (rank === null) return;
+      hits.push({ html: `<button ${data}>${icon}<span class="name">${esc(nb(name))}</span><span class="count">${esc(nb(meta))}</span></button>`, key: `${name}\n${meta}`.toLowerCase(), rank, tier, n: hits.length });
+    };
+    const qb = q.replace(/^the\s+/, ''), word = new RegExp(`(^|[^a-z0-9])${reEsc(qb)}`);
+    const norm = (t: string) => t.toLowerCase().replace(/’/g, "'");
+    const best = (names: string[], more = ''): number | null => {
+      let r: number | null = null;
+      for (const nm of names) {
+        if (!nm) continue;
+        const t = norm(nm).replace(/^the\s+/, '');
+        const k = t === qb ? 0 : t.startsWith(qb) ? 1 : word.test(t) ? 2 : t.includes(qb) ? 3 : null;
+        if (k !== null && (r === null || k < r)) r = k;
+      }
+      return r ?? (more && norm(more).includes(q) ? 4 : null);
+    };
+    const gridded = isGridded(this.data.world), pin = this.icon(this.data.icons.pin);
     const g = gridded ? parseGrid(q) : null;
-    if (g) out.push(btn(`data-go="${g[0]},${g[1]}"`, this.icon(this.data.icons.pin), gridRef(g[0], g[1]), 'Grid'));
+    const whole = /^[a-z]\s*-?\s*\d$/i.test(q);
+    if (g) add(-1, 0, `data-go="${g[0]},${g[1]}${whole ? ',1' : ''}"`, pin, whole ? q.replace(/[\s-]/g, '').toUpperCase() : gridRef(g[0], g[1]), whole ? 'Sector' : 'Grid');
     const em = q.match(/^e?\s*(\d{1,5})\s*(?:m)?\s*[,·\s]\s*s?\s*(\d{1,5})\s*(?:m)?$/i);
-    if (em && +em[1] <= MAP_M && +em[2] <= MAP_M) out.push(btn(`data-go="${+em[1]},${+em[2]}"`, this.icon(this.data.icons.pin), `E ${em[1]} · S ${em[2]}`, gridded ? gridRef(+em[1], +em[2]) : 'Position'));
+    if (em && +em[1] <= MAP_M && +em[2] <= MAP_M) add(-1, 0, `data-go="${+em[1]},${+em[2]}"`, pin, `E ${em[1]} · S ${em[2]}`, gridded ? gridRef(+em[1], +em[2]) : 'Position');
     const idx = this.data.index, toks = q.toUpperCase().match(/[A-I][1-9]/g);
-    const words = q.replace(/[a-i][1-9]/gi, ' ').split(/[\s,;]+/).filter(Boolean), only = words.map((w) => KIND_WORD[w]);
+    let none = '';
+    const ws = q.replace(/[a-i][1-9]/gi, ' ').split(/[\s,;]+/).filter(Boolean), only = ws.map((w) => KIND_WORD[w]);
     if (idx && toks && only.every(Boolean)) {
       const want = [...new Set(toks)], kinds = only.length ? [...new Set(only)] : ['ecolab', 'wreck', 'cave'];
       const name: Record<string, string> = { ecolab: 'testing station', wreck: 'wreck', cave: 'cave' };
-      const hits: [string, string[]][] = [];
+      const found: [string, string[]][] = [];
       for (const [n, t] of Object.entries(idx)) {
         const why = want.map((sct) => { const k = kinds.find((x) => t[x]?.includes(sct)); return k ? `${name[k]} ${sct}` : ''; });
-        if (why.every(Boolean)) hits.push([n, why]);
+        if (why.every(Boolean)) found.push([n, why]);
       }
-      const every = hits.length > 1 && hits.length === Object.keys(idx).length;
-      for (const [n, why] of every ? [hits.find(([n]) => +n === this.data.layout) ?? hits[0]] : hits) {
+      if (!found.length) none = `No layout has a ${kinds.map((k) => name[k]).join(', ').replace(/, ([^,]*)$/, ' or $1')} in ${want.join(' and ')}`;
+      const every = found.length > 1 && found.length === Object.keys(idx).length;
+      for (const [n, why] of every ? [found.find(([n]) => +n === this.data.layout) ?? found[0]] : found) {
         const L = this.data.layers.find((l) => l.id === kinds.find((x) => why[0].startsWith(name[x])));
-        out.push(btn(`data-layout="${n}"`, this.icon(L?.icon ?? this.data.icons.pin), `${every ? 'Every layout' : `Layout ${+n + 1}`} · ${why.join(', ')}`, ''));
+        add(-1, 0, `data-layout="${n}"`, this.icon(L?.icon ?? this.data.icons.pin), `${every ? 'Every layout' : `Layout ${+n + 1}`} · ${why.join(', ')}`, '');
       }
     }
+    const resNames = new Set<string>();
     for (const r of this.data.resources) {
-      const hay = [r.name, r.game ?? '', ...r.aliases].join(' ').toLowerCase();
-      if (!hay.includes(q)) continue;
-      const n = r.nodes[0] + r.nodes[1];
-      out.push(btn(`data-res="${r.id}"`, this.icon(r.icon), resLabel(r), n ? `${fmt(n)} spots` : 'Resource'));
-      r.spots.forEach((s, i) => out.push(btn(`data-hit="res:${r.id}|${i}"`, this.icon(r.icon), s.near ? `Near ${s.near}` : gridRef(s.x, s.y), s.n ? `about ${Math.max(1, Math.round(s.n))} nodes` : s.region ?? gridRef(s.x, s.y))));
+      const k = best([resLabel(r), r.name, ...r.aliases]);
+      if (k === null) continue;
+      resNames.add(resLabel(r).toLowerCase()); resNames.add(r.name.toLowerCase());
+      const nn = r.nodes[0] + r.nodes[1];
+      add(k, 3, `data-res="${r.id}"`, this.icon(r.icon), resLabel(r), nn ? `${fmt(nn)} spots` : 'Resource');
+      r.spots.slice(0, 6).forEach((sp, i) => add(k, 3.5, `data-hit="res:${r.id}|${i}"`, this.icon(r.icon), sp.near ? `Near ${sp.near}` : gridRef(sp.x, sp.y), sp.n ? `About ${Math.max(1, Math.round(sp.n))} nodes` : sp.region ?? gridRef(sp.x, sp.y)));
     }
-    this.mine?.points.forEach((p, i) => { if ((p.name ?? '').toLowerCase().includes(q)) out.push(btn(`data-hit="mine|${i}"`, this.icon(this.mine!.icon), p.name!, this.ref(p.x, p.y))); });
-    const zw = this.data.world === 'dd' ? 'dd' : !this.data.world ? 'hagga' : '';
-    for (const [id, name] of Object.entries(ZONES[zw] ?? {})) {
+    this.mine?.points.forEach((p, i) => add(best([p.name ?? '']), 0.5, `data-hit="mine|${i}"`, this.icon(this.mine!.icon), p.name ?? '', this.ref(p.x, p.y)));
+    for (const [id, name] of Object.entries(ZONES[zoneKey(this.data.world)] ?? {})) {
       if (id.startsWith('haz:') && !this.data.hazards) continue;
-      if (`${name} ${KEYWORDS[id] ?? ''}`.toLowerCase().includes(q)) out.push(btn(`data-zone="${id}"`, swatch(id), name, id.startsWith('haz:') ? 'Hazard' : 'Zone'));
+      add(best([name], KEYWORDS[id] ?? ''), 7, `data-zone="${id}"`, swatch(id), name, id.startsWith('haz:') ? 'Hazard' : 'Zone');
     }
-    for (const L of this.data.layers) if (L.points.length && L.name.toLowerCase().includes(q)) out.push(btn(`data-layer="${L.id}"`, this.icon(L.icon), L.name, `${L.points.length}`));
-    const c = this.cat;
-    if (c && q.length >= 3) {
-      let shown = 0;
-      c.items.forEach((it, k) => {
-        if (shown >= 6 || !it.n.toLowerCase().includes(q)) return;
-        shown++;
-        const n = it.s?.length ?? 0;
-        out.push(btn(`data-item="${k}"`, this.icon(c.icon), it.n, n ? `${n} vendor${n === 1 ? '' : 's'}` : it.c));
-      });
-      const here = this.data.world ?? 'hagga';
-      const npcs = c.npcs.map((e, j) => [e, j] as const).filter(([e]) => this.npcTitle(e).join(' ').toLowerCase().includes(q));
-      npcs.sort((a, b) => +(a[0].w !== here) - +(b[0].w !== here));
-      for (const [e, j] of npcs.slice(0, 6)) out.push(btn(`data-npc="${j}"`, this.icon(e.i), this.npcTitle(e)[0], [this.place(e), this.sells.get(j) ?? e.r].join(' · ')));
-    }
-    const hub = !!c && (this.data.world === 'arrakeen' || this.data.world === 'harko');
+    for (const L of this.data.layers) if (L.points.length && !L.hidden) add(best([L.name]), 6, `data-layer="${L.id}"`, this.icon(L.icon), L.name, fmt(L.points.length));
     for (const L of this.data.layers) {
-      if (hub || (L.group !== 'Locations' && L.group !== 'Overland')) continue;
+      if (L.group !== 'Locations' && L.group !== 'Overland') continue;
       L.points.forEach((p, i) => {
-        const hay = `${p.name ?? ''} ${p.region ?? ''} ${p.faction ?? ''} ${p.sub ?? ''}`.toLowerCase();
-        if (hay.includes(q)) out.push(btn(`data-hit="${L.id}|${i}"`, this.icon(p.icon ?? L.icon), p.name ?? L.name, p.region ?? L.name));
+        const ref = this.ref(p.x, p.y);
+        add(best([p.name ?? ''], `${p.region ?? ''} ${p.faction ?? ''} ${p.sub ?? ''}`), 1, `data-hit="${L.id}|${i}"`, this.icon(p.icon ?? L.icon), p.name ?? SINGULAR[L.id] ?? L.name, p.name ? p.region ?? L.name : [p.region, ref].filter(Boolean).join(' · '));
       });
     }
-    this.results.innerHTML = out.slice(0, 12).join('');
+    const c = this.cat, here = this.data.world ?? 'hagga', mine = new Set<number>();
+    if (q.length >= 3) {
+      if (c) {
+        const its: [number, number, number][] = [];
+        c.items.forEach((it, k) => { if (!resNames.has(it.n.toLowerCase())) { const r = best([it.n]); if (r !== null) its.push([r, it.s?.length ? 0 : 1, k]); } });
+        its.sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2]);
+        for (const [r, , k] of its.slice(0, 12)) {
+          const it = c.items[k], n = it.s?.length ?? 0;
+          add(r, 4, `data-item="${k}"`, this.icon(c.icon), itemName(it), n ? `${n} vendor${n === 1 ? '' : 's'}` : words(it.c));
+        }
+      }
+      for (const L of this.data.layers) {
+        L.points.forEach((p, i) => {
+          if (!L.people && !p.who) return;
+          for (const j of p.who ?? []) mine.add(j);
+          const role = this.roleOf(L, p);
+          const r = best([p.name ?? role, ...(p.who ?? []).map((j) => this.P[j]?.n ?? '')], `${role} ${p.faction ?? ''} ${p.region ?? ''} ${(p.quests ?? []).join(' ')}`);
+          if (r === null) return;
+          add(r, (p.who ?? []).some((j) => this.P[j]?.st) ? 2.5 : 2, `data-hit="${L.id}|${i}"`, this.icon(p.icon ?? L.icon), p.name ?? role, this.where(L, p) || role);
+        });
+      }
+      this.P.forEach((e, j) => {
+        if (e.w === here || mine.has(j)) return;
+        add(best([e.n], `${e.r} ${e.f ?? ''} ${e.at ?? ''} ${(e.qs ?? []).join(' ')}`), e.st ? 2.7 : 2.6, `data-npc="${j}"`, this.icon(e.i), e.n, WORLD_NAME[e.w] ?? e.w);
+      });
+      if (!this.Q) void this.quests().then(() => { if (this.input.value.trim().length >= 3) this.search(this.input.value); }, () => {});
+      else {
+        let ns = 0;
+        this.Q.q.forEach((x, qi) => {
+          if (HIDE.test(x.t)) return;
+          const r = best([clean(x.t)], x.g);
+          if (r !== null) { add(r, 5, `data-quest="${qi}"`, this.icon(x.k === 'j' ? 72 : 18), clean(x.t), [words(x.c), x.v].filter(Boolean).join(' · ')); return; }
+          x.s.forEach((st, si) => {
+            if (ns >= 8) return;
+            const rs = best([clean(st[1])]);
+            if (rs === null) return;
+            ns++;
+            add(rs, 8, `data-quest="${qi}|${si}"`, this.icon(x.k === 'j' ? 72 : 18), clean(st[1]), [`Step · ${clean(x.t)}`, x.v].filter(Boolean).join(' · '));
+          });
+        });
+      }
+    }
+    hits.sort((a, b) => a.rank - b.rank || a.tier - b.tier || a.n - b.n);
+    const seen = new Set<string>(), out: string[] = [];
+    for (const h of hits) if (!seen.has(h.key)) { seen.add(h.key); out.push(h.html); }
+    const MAX = 40;
+    this.results.innerHTML = (none ? `<div class="rmore">${esc(none)}</div>` : '') + out.slice(0, MAX).join('') + (out.length > MAX ? `<div class="rmore">${fmt(out.length - MAX)} more</div>` : '');
+    this.results.scrollTop = 0;
   }
 
   private resOf(L: Layer) {
@@ -426,19 +971,23 @@ export class UI {
       return [resLabel(res), [kind, p.region].filter(Boolean).join(' · ')];
     }
     if (L.id === 'mine') return [p.name ?? 'Marker', 'My marker'];
+    if (L.people) return [p.name ?? this.roleOf(L, p), [this.roleOf(L, p), p.region ?? this.ref(p.x, p.y)].filter((v, k, a) => v && a.indexOf(v) === k).join(' · ')];
     const type = SINGULAR[L.id] ?? L.name;
     return p.name ? [p.name, [type, p.region].filter(Boolean).join(' · ')] : [type, this.ref(p.x, p.y)];
   }
 
   show(L: Layer, p: Point) {
     const res = this.resOf(L), om = this.data.world === 'om';
-    const [title, meta] = this.label(L, p);
+    const [title, meta0] = this.label(L, p), ref = this.ref(p.x, p.y);
+    const meta = isGridded(this.data.world) ? meta0.split(' · ').filter((x) => x !== ref).join(' · ') : meta0;
     const lines = om ? [] : this.coords(p.x, p.y, p.z, p.g);
-    const region = this.data.world === 'dd' ? 'DeepDesert1' : 'Survival1', rname = (r?: string) => (r === 'DeepDesert1' ? 'Deep Desert' : 'Hagga Basin');
+    const region = this.data.world === 'dd' ? 'DeepDesert1' : this.data.world === 'polar' ? 'PolarCap' : 'Survival1';
+    const rname = (r?: string) => (r === 'DeepDesert1' ? 'Deep Desert' : r === 'PolarCap' ? 'Polar Cap' : 'Hagga Basin');
+    const wkey = (r?: string) => (r === 'DeepDesert1' ? 'dd' : r === 'PolarCap' ? 'polar' : 'hagga');
     const link = (goto: string, text: string) => `<button class="link" data-goto="${goto}">${esc(text)}</button>`;
-    if (L.id === 'gate' && p.to) lines.push(`<dt>Arrive</dt><dd>${link(`${p.to === 'DeepDesert1' ? 'dd' : 'hagga'}|arrive|${p.sub}`, `${rname(p.to)} · ${p.dest ?? ''}`)}</dd>`);
+    if (L.id === 'gate' && p.to) lines.push(`<dt>Arrive</dt><dd>${link(`${wkey(p.to)}|arrive|${p.sub}`, `${rname(p.to)} · ${p.dest ?? ''}`)}</dd>`);
     if (L.id === 'gate' && p.pvp) lines.push('<dt>Mode</dt><dd>Pick the PvE or PvP map at the gate</dd>');
-    if (L.id === 'landing' && p.from) lines.push(`<dt>From</dt><dd>${link(`${p.from === 'DeepDesert1' ? 'dd' : 'hagga'}|exit|${p.sub}`, `${rname(p.from)} edge, gate ${p.sub}`)}</dd>`);
+    if (L.id === 'landing' && p.from) lines.push(`<dt>From</dt><dd>${link(`${wkey(p.from)}|exit|${p.sub}`, `${rname(p.from)} edge, gate ${p.sub}`)}</dd>`);
     if (!om && L.id === 'arrive') lines.push(`<dt>Overland</dt><dd>${link(`om|gate|${p.sub}|${region}`, `Gate ${p.sub} on the overland map`)}</dd>`);
     if (!om && L.id === 'exit') lines.push(`<dt>Lands at</dt><dd>${link(`om|landing|${p.sub}|${region}`, `Overland, ${p.sub} side`)}</dd>`);
     if (res && L.id.startsWith('nodes:')) {
@@ -467,6 +1016,19 @@ export class UI {
       if (r.warn) lines.push(`<dt>Warning</dt><dd>bubbling sand and geysers for up to ${r.warn} min before the blow</dd>`);
     }
     for (const [k, v] of L.notes ?? []) lines.push(`<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`);
+    if (p.who?.length) {
+      const ps = p.who.map((j) => [this.P[j], j] as const).filter(([e]) => e);
+      if (!L.people) lines.push(`<dt>NPC</dt><dd>${esc(ps.map(([e]) => e.n).join(', '))}</dd>`);
+      if (p.faction) lines.push(`<dt>Faction</dt><dd>${esc(p.faction)}</dd>`);
+      if (ps.some(([e]) => e.st)) lines.push('<dt>Appears</dt><dd>only while a quest needs them here</dd>');
+      const c = this.cat;
+      for (const [e, j] of ps) {
+        const n = c && e.v ? c.items.filter((it) => it.s?.includes(j)).length : 0;
+        if (n) lines.push(`<dt>Sells</dt><dd>${n} item${n === 1 ? '' : 's'}${this.sells.has(j) ? `, mostly ${esc(this.sells.get(j)!.toLowerCase())}` : ''}</dd>`);
+      }
+      const who = ps[0]?.[0].n ?? '';
+      if (p.quests?.length) lines.push(`<dt>Quests</dt><dd>${p.quests.map((t) => `<button class="link" data-qt="${esc(t)}" data-who="${esc(who)}">${esc(clean(t))}</button>`).join('')}</dd>`);
+    }
     const lead = p.desc || p.img ? `<div class="lead">${p.img ? `<img src="${esc(p.img)}" alt="">` : ''}${p.desc ? `<p>${esc(p.desc)}</p>` : ''}</div>` : '';
     const i = L.id === 'mine' ? L.points.indexOf(p) : -2;
     this.open(this.icon(p.icon ?? L.icon, 22), title, meta, lines, lead, i >= 0 ? this.actions(i, p.name ?? '') : '');
@@ -475,10 +1037,8 @@ export class UI {
   private showZone(id: string) {
     const box = this.root.querySelector<HTMLInputElement>(`input[data-overlay="${id}"]`);
     if (box && !box.checked) { box.checked = true; box.dispatchEvent(new Event('change')); }
-    const notes = ZONE_NOTES[id];
-    if (!notes) return;
-    const name = ZONES[this.data.world === 'dd' ? 'dd' : 'hagga'][id];
-    this.open(swatch(id), name, `${id.startsWith('haz:') ? 'Hazard' : 'Zone'} · ${this.data.world === 'dd' ? 'Deep Desert' : 'Hagga Basin'}`, notes.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`));
+    const name = ZONES[zoneKey(this.data.world)]?.[id] ?? id;
+    this.open(swatch(id), name, `${id.startsWith('haz:') ? 'Hazard' : 'Zone'} · ${WORLD_NAME[zoneKey(this.data.world)]}`, (ZONE_NOTES[id] ?? []).map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`));
   }
 
   showPin(x: number, y: number, h: number, g = h) {
@@ -493,7 +1053,9 @@ export class UI {
     const [title, meta] = this.label(t.L, t.p);
     this.tipEl.innerHTML = `${this.icon(t.p.icon ?? t.L.icon, 20)}<span class="txt"><b>${esc(title)}</b><span>${esc(meta)}</span></span>`;
     this.tipEl.hidden = false;
-    const w = this.tipEl.offsetWidth, h = this.tipEl.offsetHeight;
+    this.tipEl.style.width = '';
+    const w = Math.ceil(this.tipEl.getBoundingClientRect().width), h = this.tipEl.offsetHeight;
+    this.tipEl.style.width = `${w}px`;
     const x = Math.min(Math.max(t.x - w / 2, 8), window.innerWidth - w - 8);
     const above = t.y - t.r - 6 - h;
     const y = above < 8 ? t.y + t.r + 6 : above;
@@ -502,42 +1064,146 @@ export class UI {
 
   private ref(x: number, y: number) {
     const w = this.data.world;
-    return !w || w === 'dd' ? gridRef(x, y) : `E ${Math.round(x)} m · S ${Math.round(y)} m`;
+    return isGridded(w) ? gridRef(x, y) : `E ${Math.round(x)} m · S ${Math.round(y)} m`;
   }
 
   private coords(x: number, y: number, z: number, g: number) {
-    const w = this.data.world, gridded = !w || w === 'dd';
+    const gridded = isGridded(this.data.world);
     const lines = [...(gridded ? [`<dt>Grid</dt><dd>${gridRef(x, y)}</dd>`] : []), `<dt>Position</dt><dd>E ${Math.round(x)} m · S ${Math.round(y)} m</dd>`];
     lines.push(`<dt>Elevation</dt><dd>${Math.round(z)} m${Math.abs(z - g) > 3 ? ` · ground ${Math.round(g)} m` : ''}</dd>`);
     return lines;
   }
 
-  private open(icon: string, title: string, meta: string, lines: string[], lead = '', tail = '') {
-    this.card.innerHTML = `<button class="x" aria-label="Close">×</button><h3>${icon}<span>${esc(title)}</span></h3><div class="meta">${esc(meta)}</div>${lead}<dl>${lines.join('')}</dl>${tail}`;
+  private open(icon: string, title: string, meta: string, lines: string[], lead = '', tail = '', key = '') {
+    const was = this.card.querySelector<HTMLElement>('.body'), keep = key && key === this.cardKey && !this.card.hidden && was ? was.scrollTop : 0;
+    this.card.innerHTML = `<button class="x" aria-label="Close">${XMARK}</button><div class="body"><h3>${icon}<span>${esc(nb(title))}</span></h3><div class="meta">${esc(nb(meta))}</div>${lead}<dl>${lines.join('')}</dl>${tail}</div>`;
+    this.cardKey = key;
     this.card.hidden = false;
+    if (keep) this.card.querySelector<HTMLElement>('.body')!.scrollTop = keep;
   }
 
-  hide() { this.card.hidden = true; }
+  hide() { this.card.hidden = true; this.cardKey = ''; }
 
   cursor(x: number, y: number, h: number | null) {
-    if (x < 0 || y < 0 || x > MAP_M || y > MAP_M) { this.readout.textContent = ''; return; }
-    const w = this.data.world;
-    this.readout.textContent = `${!w || w === 'dd' ? `${gridRef(x, y)}   ` : ''}E ${Math.round(x)} · S ${Math.round(y)}${h === null ? '' : `   ${Math.round(h)} m`}`;
+    if (!(x >= 0 && y >= 0 && x <= MAP_M && y <= MAP_M)) { this.readout.textContent = ''; return; }
+    const p = (v: number) => String(Math.round(v)).padStart(4, '\u2007');
+    const t = `${isGridded(this.data.world) ? `${gridRef(x, y)}   ` : ''}E ${p(x)} m · S ${p(y)} m${h === null || !Number.isFinite(h) ? '' : `   Elevation ${p(h)} m`}`;
+    this.readout.textContent = t;
+    const shape = t.replace(/\d/g, '0');
+    if (shape !== this.roShape) {
+      this.roShape = shape;
+      this.readout.style.width = '';
+      this.readout.style.width = `${Math.ceil(this.readout.getBoundingClientRect().width)}px`;
+    }
   }
 
-  placeLabels(toScreen: (x: number, y: number) => [number, number], on: boolean) {
-    const L = this.data.labels ?? [];
-    this.mapLabels.forEach((el, i) => {
-      el.hidden = !on;
-      if (on) { const [sx, sy] = toScreen(L[i].x, L[i].y); el.style.transform = `translate(${Math.round(sx)}px, ${Math.round(sy)}px) translate(-50%, -50%)`; }
-    });
+  private fresh() {
+    if (this.boxEpoch === fontEpoch) return;
+    this.boxEpoch = fontEpoch;
+    this.labelBox = null;
+    this.gridBox = null;
   }
 
-  placeGrid(toScreen: (x: number, y: number) => [number, number], on: boolean) {
+  placeLabels(toScreen: (x: number, y: number) => [number, number], on: boolean, k = 0, shown?: Set<string>, view?: number[]) {
+    const L = this.data.labels ?? [], els = this.mapLabels;
+    if (!on || !els.length) { for (const el of els) el.hidden = true; return; }
+    this.fresh();
+    if (!this.labelBox) { for (const el of els) el.hidden = false; this.labelBox = els.map((el) => [el.offsetWidth, el.offsetHeight]); }
+    const order = (this.labelOrder ??= L.map((_, i) => i).sort((a, b) => +!!L[b].big - +!!L[a].big || a - b));
+    const [V0, V1, V2, V3] = view ?? [0, 0, window.innerWidth, window.innerHeight], taken: number[][] = [], icons: number[][] = [];
+    const at = (this.labelAt ??= L.map((l) => {
+      let best: [number, number, number] | null = null, bd = 50;
+      for (const Ly of this.data.layers) for (const p of Ly.points) { const d = Math.hypot(p.x - l.x, p.y - l.y); if (d < bd) { bd = d; best = [p.x, p.y, Ly.size]; } }
+      return best;
+    }));
+    const meet = (a: number[], b: number[], g = 0) => a[0] < b[2] + g && a[2] > b[0] - g && a[1] < b[3] + g && a[3] > b[1] - g;
+    if (k) for (const Ly of this.data.layers) if (!shown || shown.has(Ly.id)) for (const p of Ly.points) {
+      const [x, y] = toScreen(p.x, p.y), s = (Ly.size * k) / 2;
+      icons.push([x - s, y - s, x + s, y + s]);
+    }
+    const cluster = (b: number[]) => {
+      const cx = (b[0] + b[2]) / 2, cy = (b[1] + b[3]) / 2, R = (b[2] - b[0]) * 2;
+      let u = b, grown = true;
+      while (grown) {
+        grown = false;
+        for (const t of icons) {
+          if (Math.hypot((t[0] + t[2]) / 2 - cx, (t[1] + t[3]) / 2 - cy) > R || !meet(u, t, 3) || (t[0] >= u[0] && t[1] >= u[1] && t[2] <= u[2] && t[3] <= u[3])) continue;
+          u = [Math.min(u[0], t[0]), Math.min(u[1], t[1]), Math.max(u[2], t[2]), Math.max(u[3], t[3])];
+          grown = true;
+        }
+      }
+      return u;
+    };
+    for (const i of order) {
+      const el = els[i], [w, h] = this.labelBox[i], [sx, sy] = toScreen(L[i].x, L[i].y), a = k ? at[i] : null;
+      let spots = [[sx - w / 2, sy - h / 2]];
+      if (a) {
+        const [ax, ay] = toScreen(a[0], a[1]), s = (a[2] * k) / 2, own = [ax - s, ay - s, ax + s, ay + s];
+        const ring = (b: number[]) => {
+          const below = [ax - w / 2, b[3] + 2], above = [ax - w / 2, b[1] - 2 - h], right = [b[2] + 4, ay - h / 2], left = [b[0] - 4 - w, ay - h / 2];
+          return L[i].big ? [below, above, right, left] : [right, left, below, above];
+        };
+        spots = [...ring(own), ...ring(cluster(own))];
+      }
+      let pick: number[] | null = null, fall: number[] | null = null, least = Infinity;
+      for (const whole of k ? [true] : [true, false]) {
+        for (const [cx, cy] of spots) {
+          const x = Math.round(cx), y = Math.round(cy), r = [x - 4, y - 4, x + w + 4, y + h + 4], c = [x - 2, y - 2, x + w + 2, y + h + 2];
+          if (!Number.isFinite(x + y) || taken.some((t) => meet(r, t))) continue;
+          if (whole ? x < V0 || y < V1 || x + w > V2 || y + h > V3 : x + w <= V0 || y + h <= V1 || x >= V2 || y >= V3) continue;
+          const n = icons.filter((t) => meet(c, t)).length;
+          if (!n) { pick = r; break; }
+          if (L[i].big && n < least) { least = n; fall = r; }
+        }
+        if (pick || fall) break;
+      }
+      const r = pick ?? fall;
+      el.hidden = !r;
+      if (!r) continue;
+      taken.push(r);
+      el.style.transform = `translate(${r[0] + 4}px, ${r[1] + 4}px)`;
+    }
+  }
+
+  placeGrid(toScreen: (x: number, y: number) => [number, number] | [number, number, number], on: boolean) {
+    const n = Math.round(MAP_M / SECTOR_M), W = window.innerWidth, H = window.innerHeight, d = SECTOR_M * 0.05;
+    if (on) {
+      this.fresh();
+      if (!this.gridBox) { for (const el of this.labels) el.hidden = false; this.gridBox = this.labels.map((el) => [el.offsetWidth, el.offsetHeight]); }
+    }
     this.labels.forEach((el, i) => {
-      const n = Math.round(MAP_M / SECTOR_M), [sx, sy] = toScreen(...sectorCorner(i % n, Math.floor(i / n)));
-      el.hidden = !on;
-      if (on) el.style.transform = `translate(${Math.round(sx + 6)}px, ${Math.round(sy + 5)}px)`;
+      const [cx, cy] = sectorCorner(i % n, Math.floor(i / n));
+      const [sx, sy, a = 1] = on ? toScreen(cx, cy) : [NaN, NaN, 0];
+      const show = a >= 0.25 && sx > -60 && sy > -60 && sx < W + 60 && sy < H + 60;
+      el.hidden = !show;
+      if (!show) return;
+      const [tx, ty] = toScreen(cx + d, cy + d);
+      let dx = tx - sx, dy = ty - sy, len = Math.hypot(dx, dy);
+      if (!(len > 0.5)) { dx = 1; dy = 1; len = Math.SQRT2; }
+      const [w, h] = this.gridBox![i];
+      el.style.transform = `translate(${Math.round(sx + (dx / len) * 16 - w / 2)}px, ${Math.round(sy + (dy / len) * 16 - h / 2)}px)`;
+      el.style.opacity = a < 1 ? a.toFixed(2) : '';
     });
+  }
+
+  flash(x: number, y: number, z: number, px: number) {
+    const el = this.flashEl;
+    this.flashAt = [x, y, z, px];
+    el.hidden = true;
+    void el.offsetWidth;
+    el.style.setProperty('--d', `${Math.round(px * 1.9)}px`);
+    el.hidden = false;
+    clearTimeout(this.flashTimer);
+    this.flashTimer = window.setTimeout(() => this.unflash(), 1500);
+  }
+
+  unflash() { this.flashAt = null; this.flashEl.hidden = true; clearTimeout(this.flashTimer); }
+
+  placeFlash(toScreen: (x: number, y: number, z: number) => [number, number], lift: number) {
+    const f = this.flashAt;
+    if (!f) return;
+    const [sx, sy] = toScreen(f[0], f[1], f[2]);
+    this.flashEl.style.visibility = Number.isFinite(sx) ? '' : 'hidden';
+    this.flashEl.style.transform = `translate(${Math.round(sx)}px, ${Math.round(sy - lift * (f[3] / 2 + 3))}px)`;
   }
 }

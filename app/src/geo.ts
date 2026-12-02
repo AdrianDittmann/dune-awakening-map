@@ -1,6 +1,6 @@
 import { program, loadImage } from './gl';
 import { binary, json } from './data';
-import { MAP_M } from './coords';
+import { MAP_M, GRID_GLSL, setGrid, type GridShape } from './coords';
 
 interface GLod { v: number; n: number; i: number; c: number; min: number[]; scale: number[] }
 interface GMesh { name: string; mat: number; lods: GLod[]; ctr: number[]; r: number; b?: number }
@@ -9,17 +9,22 @@ interface GPart { file: string; count: number; b: number[] }
 interface GSet extends GPart { ctr: number[]; r: number }
 interface GDetail { cell: number; meshes: GMesh[]; bundles: GBundle[]; sectors: Record<string, GPart>; sets?: Record<string, GSet> }
 interface Bufs { vbo: WebGLBuffer; ibo: WebGLBuffer }
+export interface Caps { vao: WebGLVertexArrayObject; vbo: WebGLBuffer; runs: number[][] }
 interface GMeta { vbytes: number; ibytes: number; count: number; cell: number; chunks: string[]; meshes: GMesh[]; fixed?: number[]; sets?: number[][]; place?: Record<string, number[][]>; detail?: GDetail }
 
-export const LIGHT = `
-const vec3 SUN = vec3(0.5726, 0.3879, 0.5726);
-vec3 shade(vec3 base, vec3 n, vec3 w, vec3 eye, float span) {
-  float l = max(dot(n, SUN), 0.0);
-  vec3 sky = mix(vec3(0.42, 0.36, 0.30), vec3(0.55, 0.56, 0.58), n.y * 0.5 + 0.5);
-  vec3 c = base * (sky * 0.78 + vec3(1.0, 0.94, 0.84) * l * 0.95);
+const LIGHT = `
+const vec3 SUN = vec3(0.5572, 0.6157, 0.5572);
+vec3 srgb(vec3 l) {
+  l = clamp(l, 0.0, 1.0);
+  return mix(l * 12.92, 1.055 * pow(l, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, l));
+}
+vec3 shade(vec3 alb, vec3 n, vec3 w, vec3 eye, float span) {
+  vec3 c = srgb(alb * (1.2175 * max(dot(n, SUN), 0.0) + vec3(0.5009, 0.4099, 0.3279)));
   float f = 1.0 - exp(-distance(w, eye) / (span * 1.1));
-  return mix(c, vec3(0.80, 0.70, 0.58), f * 0.55);
+  return mix(c, vec3(0.80, 0.70, 0.58), f * 0.55 * (1.0 - u_flat));
 }`;
+
+const ROCK = [0.05, 0.035, 0.025, 0.40, 0.29, 0.20], POLAR_ROCK = [0.030, 0.023, 0.019, 0.34, 0.29, 0.25];
 
 const VS = `#version 300 es
 in vec3 a_pos;
@@ -29,11 +34,14 @@ in vec4 a_r2;
 uniform vec3 u_min;
 uniform vec3 u_scale;
 uniform mat4 u_vp;
+uniform float u_mr;
 out vec3 v_map;
 out vec3 v_w;
+flat out float v_r;
 void main() {
   vec4 l = vec4(u_min + (a_pos * 0.5 + 0.5) * u_scale, 1.0);
   vec3 m = vec3(dot(a_r0, l), dot(a_r1, l), dot(a_r2, l));
+  v_r = u_mr * max(length(vec3(a_r0.x, a_r1.x, a_r2.x)), max(length(vec3(a_r0.y, a_r1.y, a_r2.y)), length(vec3(a_r0.z, a_r1.z, a_r2.z))));
   v_map = m;
   v_w = vec3(m.x, m.z, m.y);
   gl_Position = u_vp * vec4(v_w, 1.0);
@@ -46,34 +54,56 @@ uniform sampler2D u_rad;
 uniform int u_mat;
 uniform vec3 u_eye;
 uniform float u_span;
+uniform float u_fog;
 uniform vec4 u_clip;
+uniform sampler2D u_cut;
+uniform vec4 u_cutr;
+uniform vec4 u_cutm;
+uniform float u_flat;
+uniform vec3 u_rock[2];
 in vec3 v_map;
 in vec3 v_w;
+flat in float v_r;
 out vec4 o;
 ${LIGHT}
+${GRID_GLSL}
 void main() {
   if (u_clip.z > u_clip.x && (v_map.x < u_clip.x || v_map.y < u_clip.y || v_map.x > u_clip.z || v_map.y > u_clip.w)) discard;
+  if (u_cutr.w > 1.5) {
+    vec2 q = v_map.xy - u_cutr.xy;
+    if (u_mat != 0 && q.x >= 0.0 && q.y >= 0.0 && q.x <= u_cutm.z && q.y <= u_cutm.w) discard;
+  } else if (u_cutr.w > 0.5) {
+    ivec2 q = ivec2(floor((v_map.xy - u_cutr.xy) / u_cutr.z)), sz = textureSize(u_cut, 0);
+    if (q.x >= 0 && q.y >= 0 && q.x < sz.x && q.y < sz.y) {
+      vec3 t = floor(texelFetch(u_cut, q, 0).rgb * 255.0 + 0.5);
+      float c = t.r * 256.0 + t.g;
+      int f = int(t.b) & 3;
+      bool soft = ((int(u_cutm.x) >> u_mat) & 1) != 0, big = u_cutm.y > 0.0 && 2.0 * v_r > u_cutm.y;
+      if (c < 65535.0 && (!soft || (f & (big ? 2 : 1)) != 0) && v_map.z >= c / 16.0 - 2048.0) discard;
+    }
+  }
   vec3 n = normalize(cross(dFdx(v_w), dFdy(v_w)));
   vec2 uv = v_map.xy / 10160.0 + 0.0503937;
-  vec3 base;
+  float rv = texture(u_red, uv).r;
+  vec3 alb;
   if (u_mat == 0) {
     float h = clamp(n.y * 0.6 + 0.4, 0.0, 1.0);
-    vec3 rock = mix(vec3(0.50, 0.40, 0.31), vec3(0.78, 0.66, 0.52), h);
-    vec3 red = mix(vec3(0.52, 0.27, 0.15), vec3(0.80, 0.52, 0.34), h);
-    base = mix(rock, red, texture(u_red, uv).r);
-  } else if (u_mat == 3) {
-    base = vec3(0.60, 0.62, 0.63);
+    alb = mix(mix(u_rock[0], u_rock[1], h), mix(vec3(0.07, 0.025, 0.012), vec3(0.44, 0.19, 0.09), h), rv);
+  } else if (u_mat == 1) {
+    alb = vec3(0.3185, 0.2961, 0.2623);
   } else if (u_mat == 2) {
-    base = vec3(0.66, 0.60, 0.52);
+    alb = vec3(0.4200, 0.3434, 0.2519);
+  } else if (u_mat == 3) {
+    alb = vec3(0.40, 0.41, 0.42);
   } else if (u_mat == 4) {
-    base = vec3(0.70, 0.58, 0.42);
+    alb = vec3(0.4470, 0.2961, 0.1470);
   } else if (u_mat == 5) {
-    base = mix(vec3(0.80, 0.63, 0.45), vec3(0.74, 0.40, 0.22), texture(u_red, uv).r);
+    alb = mix(vec3(0.72, 0.52, 0.33), vec3(0.58, 0.17, 0.05), rv);
   } else {
-    base = vec3(0.58, 0.56, 0.53);
+    alb = vec3(0.6105, 0.7230, 0.8228);
   }
-  base += 0.3 * texture(u_rad, uv).r * (vec3(0.80, 0.84, 0.56) - base);
-  o = vec4(shade(base, n, v_w, u_eye, u_span), 1.0);
+  alb += 0.3 * texture(u_rad, uv).r * (vec3(0.62, 0.68, 0.30) - alb);
+  o = vec4(gridded(shade(alb, n, v_w, u_eye, u_fog), v_w.xz), 1.0);
 }`;
 
 const NEAR_MAX_M = 2600;
@@ -261,6 +291,7 @@ class Pack {
       gl.uniform3fv(u.u_min, L.min);
       gl.uniform3fv(u.u_scale, L.scale);
       gl.uniform1i(u.u_mat, mesh.mat);
+      gl.uniform1f(u.u_mr, mesh.r);
       gl.drawElementsInstanced(gl.TRIANGLES, L.c, gl.UNSIGNED_SHORT, L.i, cnt);
       tris += (L.c / 3) * cnt;
     }
@@ -303,16 +334,24 @@ export class Geo {
   private loc: Loc = {};
   private u: Uni = {};
   private clip = [0, 0, 0, 0];
+  private rock = ROCK;
+  flat = 0;
+  grid: GridShape | null = null;
+  cut: { tex: WebGLTexture | null; r: number[]; caps: Caps | null; hold?: number[] } | null = null;
+  fog = 0;
+  soft = 0;
+  big = 0;
 
   constructor(private gl: WebGL2RenderingContext) {
     this.prog = program(gl, VS, FS);
     for (const a of ['a_pos', 'a_r0', 'a_r1', 'a_r2']) this.loc[a] = gl.getAttribLocation(this.prog, a);
-    for (const n of ['u_min', 'u_scale', 'u_vp', 'u_mat', 'u_red', 'u_rad', 'u_eye', 'u_span', 'u_clip']) this.u[n] = gl.getUniformLocation(this.prog, n);
+    for (const n of ['u_min', 'u_scale', 'u_vp', 'u_mat', 'u_red', 'u_rad', 'u_eye', 'u_span', 'u_fog', 'u_clip', 'u_mr', 'u_cut', 'u_cutr', 'u_cutm', 'u_flat', 'u_rock']) this.u[n] = gl.getUniformLocation(this.prog, n);
   }
 
-  async load(url: string, onReady: () => void, opts: { layout?: number; masks?: boolean; clip?: number[] } = {}) {
+  async load(url: string, onReady: () => void, opts: { layout?: number; masks?: boolean; clip?: number[]; polar?: boolean } = {}) {
     const gl = this.gl, masks = opts.masks !== false;
     this.clip = opts.clip ?? [0, 0, MAP_M, MAP_M];
+    this.rock = opts.polar ? POLAR_ROCK : ROCK;
     const [lib, red, rad] = await Promise.all([
       library(url),
       masks ? loadImage('./data/redness_mask.png') : null,
@@ -404,6 +443,57 @@ export class Geo {
     return p;
   }
 
+  caps(px: Uint8Array, w: number, h: number, x0: number, y0: number, mpp: number, fill: number | null): Caps | null {
+    const out: number[][] = [[], [], [], [], [], [], [], []];
+    let lo = Infinity;
+    const emit = (q: number[], j1: number) => {
+      const ax = x0 + q[0] * mpp, bx = x0 + q[1] * mpp, ay = y0 + q[2] * mpp, by = y0 + j1 * mpp, z = q[3] / 16 - 2048;
+      out[q[4]].push(ax, ay, z, bx, ay, z, bx, by, z, ax, ay, z, bx, by, z, ax, by, z);
+    };
+    let open = new Map<number, number[]>();
+    for (let j = 0; j < h; j++) {
+      const next = new Map<number, number[]>();
+      for (let i = 0; i < w;) {
+        const k = (j * w + i) * 3, b = px[k + 2];
+        if (px[k] !== 255 || px[k + 1] !== 255) lo = Math.min(lo, (px[k] << 8) | px[k + 1]);
+        if (!(b & 4)) { i++; continue; }
+        const c = (px[k] << 8) | px[k + 1];
+        let e = i + 1;
+        for (; e < w; e++) { const q = (j * w + e) * 3; if ((px[q + 2] & 0xfc) !== (b & 0xfc) || ((px[q] << 8) | px[q + 1]) !== c) break; }
+        const key = ((i * 16384 + e) * 65536 + c) * 8 + ((b >> 3) & 7), q = open.get(key);
+        if (q) { open.delete(key); next.set(key, q); } else next.set(key, [i, e, j, c, (b >> 3) & 7]);
+        i = e;
+      }
+      for (const q of open.values()) emit(q, j);
+      open = next;
+    }
+    for (const q of open.values()) emit(q, h);
+    const base: number[] = [];
+    if (fill !== null && lo < Infinity) {
+      const z = Math.min(fill, lo / 16 - 2048 - 1.5) - 1, ax = x0, bx = x0 + w * mpp, ay = y0, by = y0 + h * mpp;
+      base.push(ax, ay, z, bx, ay, z, bx, by, z, ax, ay, z, bx, by, z, ax, by, z);
+    }
+    const total = out.reduce((a, v) => a + v.length, base.length);
+    if (!total) return null;
+    const all = new Float32Array(total), runs: number[][] = [];
+    let at = 0;
+    out.forEach((v, m) => { if (v.length) { all.set(v, at); runs.push([m, at / 3, v.length / 3, 0]); at += v.length; } });
+    if (base.length) { all.set(base, at); runs.push([5, at / 3, base.length / 3, 1]); }
+    const gl = this.gl, vao = gl.createVertexArray()!, vbo = gl.createBuffer()!;
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    gl.bufferData(gl.ARRAY_BUFFER, all, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(this.loc.a_pos);
+    gl.vertexAttribPointer(this.loc.a_pos, 3, gl.FLOAT, false, 12, 0);
+    gl.bindVertexArray(null);
+    return { vao, vbo, runs };
+  }
+
+  freeCaps(c: Caps) {
+    this.gl.deleteVertexArray(c.vao);
+    this.gl.deleteBuffer(c.vbo);
+  }
+
   dispose() {
     const gl = this.gl;
     this.disposed = true;
@@ -431,7 +521,16 @@ export class Geo {
     gl.uniformMatrix4fv(this.u.u_vp, false, vp);
     gl.uniform3fv(this.u.u_eye, eye);
     gl.uniform1f(this.u.u_span, span);
+    gl.uniform1f(this.u.u_fog, this.fog || span);
     gl.uniform4fv(this.u.u_clip, this.clip);
+    gl.uniform1f(this.u.u_flat, this.flat);
+    gl.uniform3fv(this.u.u_rock, this.rock);
+    setGrid(gl, this.prog, this.grid, span);
+    const c = this.cut;
+    gl.activeTexture(gl.TEXTURE8); gl.bindTexture(gl.TEXTURE_2D, c?.tex ?? null);
+    gl.uniform1i(this.u.u_cut, 8);
+    gl.uniform4f(this.u.u_cutr, c ? c.r[0] : 0, c ? c.r[1] : 0, c ? c.r[2] : 1, c ? (c.tex ? 1 : 2) : 0);
+    gl.uniform4f(this.u.u_cutm, this.soft, this.big, c?.hold?.[0] ?? 0, c?.hold?.[1] ?? 0);
     gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, this.red!);
     gl.uniform1i(this.u.u_red, 2);
     gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, this.rad!);
@@ -439,6 +538,23 @@ export class Geo {
     gl.activeTexture(gl.TEXTURE0);
     let tris = this.base.draw(this.loc, this.u, planes, eye, focal, 1.5);
     if (dist <= NEAR_MAX_M) for (const p of this.near.values()) if (p) tris += p.draw(this.loc, this.u, planes, eye, focal, 2);
+    if (c?.caps) {
+      gl.uniform4f(this.u.u_cutr, 0, 0, 1, 0);
+      gl.uniform3f(this.u.u_min, -1, -1, -1);
+      gl.uniform3f(this.u.u_scale, 2, 2, 2);
+      gl.uniform1f(this.u.u_mr, 0);
+      gl.bindVertexArray(c.caps.vao);
+      gl.vertexAttrib4f(this.loc.a_r0, 1, 0, 0, 0);
+      gl.vertexAttrib4f(this.loc.a_r1, 0, 1, 0, 0);
+      gl.vertexAttrib4f(this.loc.a_r2, 0, 0, 1, 0);
+      for (const [m, first, count, base] of c.caps.runs) {
+        if (base) setGrid(gl, this.prog, null, span);
+        gl.uniform1i(this.u.u_mat, m);
+        gl.drawArrays(gl.TRIANGLES, first, count);
+        tris += count / 3;
+      }
+      gl.bindVertexArray(null);
+    }
     this.drawn = tris;
   }
 }

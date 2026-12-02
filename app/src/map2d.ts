@@ -1,8 +1,10 @@
 import { program, loadImage, texture, type TileSource } from './gl';
 import { MAP_M, gridLines } from './coords';
-import type { Markers } from './markers';
+import { iconScale, type Markers } from './markers';
 import type { Layer, MapData, Pick } from './types';
 import { HAZ_GLSL, Lines, type HazOn } from './hazard';
+import { zoomPath, ease, type Path } from './fly';
+import { shared, fromB64 } from './data';
 
 const QUAD_VS = `#version 300 es
 in vec2 a;
@@ -44,7 +46,9 @@ out vec4 o;
 void main() { o = hazard(v_uv * u_size, v_uv, u_mpp); }`;
 
 interface Tile { tex?: WebGLTexture; loading: boolean; z: number; used: number }
-const KEEP_TILES = 40;
+interface PatchTex { tex: Partial<Record<'cut' | 'roofs', WebGLTexture | 'loading'>>; t: number; used: number; b?: Record<'cut' | 'roofs', string> }
+const KEEP_TILES = 40, KEEP_PATCHES = 4, FADE_MS = 180;
+export const MAX_PPM = 16;
 
 export class Map2D {
   cx = MAP_M / 2;
@@ -58,7 +62,9 @@ export class Map2D {
   selected: Pick | null = null;
   pin: { x: number; y: number } | null = null;
   grid = true;
+  roofs = true;
   haz: HazOn = { q: true, d: true };
+  private patchTex = new Map<number, PatchTex | 'loading'>();
   private hazTex: WebGLTexture | null = null;
   private hazProg: WebGLProgram | null = null;
   private lines: Lines | null = null;
@@ -74,7 +80,7 @@ export class Map2D {
   private disposed = false;
   private order: Layer[];
 
-  constructor(private gl: WebGL2RenderingContext, private data: MapData, private all: Layer[], private markers: Markers, private src: TileSource, private redraw: () => void) {
+  constructor(private gl: WebGL2RenderingContext, private data: MapData, private all: Layer[], private markers: Markers, private src: TileSource, private redraw: () => void, private cutSrc: TileSource | null = null) {
     this.quadProg = program(gl, QUAD_VS, QUAD_FS);
     this.lineProg = program(gl, LINE_VS, LINE_FS);
     this.order = [...all].sort((a, b) => a.size - b.size);
@@ -112,16 +118,18 @@ export class Map2D {
   }
 
   private fitted = false;
+  private anim: { t0: number; path: Path; done?: () => void } | null = null;
   inset = 0;
   insetBottom = 0;
+  insetTop = 0;
 
   resize(w: number, h: number, dpr: number) {
     if (w < 2 || h < 2) return;
     this.w = w; this.h = h; this.dpr = dpr;
     if (!this.fitted) {
-      this.ppm = (Math.min(w - this.inset, h - this.insetBottom) / MAP_M) * 0.94;
+      this.ppm = (Math.min(w - this.inset, h - this.insetBottom - this.insetTop) / MAP_M) * 0.94;
       this.cx = MAP_M / 2 - this.inset / 2 / this.ppm;
-      this.cy = MAP_M / 2 + this.insetBottom / 2 / this.ppm;
+      this.cy = MAP_M / 2 + (this.insetBottom - this.insetTop) / 2 / this.ppm;
       this.fitted = true;
     }
   }
@@ -129,7 +137,7 @@ export class Map2D {
   minPpm() { return (Math.min(this.w, this.h) / MAP_M) * 0.6; }
 
   clamp() {
-    this.ppm = Math.min(Math.max(this.ppm, this.minPpm()), 6);
+    this.ppm = Math.min(Math.max(this.ppm, this.minPpm()), MAX_PPM);
     this.cx = Math.min(Math.max(this.cx, -this.inset / 2 / this.ppm), MAP_M);
     this.cy = Math.min(Math.max(this.cy, 0), MAP_M + this.insetBottom / 2 / this.ppm);
   }
@@ -157,20 +165,39 @@ export class Map2D {
     this.clamp();
   }
 
-  flyTo(x: number, y: number, ppm?: number) {
-    this.cx = x; this.cy = y;
-    if (ppm) this.ppm = ppm;
+  center(): [number, number] { return [this.cx + this.inset / 2 / this.ppm, this.cy - this.insetBottom / 2 / this.ppm]; }
+
+  setView(v: number[]) { this.cx = v[0]; this.cy = v[1]; this.ppm = v[2]; this.fitted = true; this.clamp(); }
+
+  setCenter(x: number, y: number, ppm = this.ppm) {
+    this.ppm = Math.min(Math.max(ppm, this.minPpm()), MAX_PPM);
+    this.cx = x - this.inset / 2 / this.ppm;
+    this.cy = y + this.insetBottom / 2 / this.ppm;
     this.clamp();
   }
+
+  flyTo(x: number, y: number, ppm = this.ppm, done?: () => void, top = 0) {
+    const [ux, uy] = this.center(), to = Math.min(Math.max(ppm, this.minPpm()), MAX_PPM);
+    this.anim = { t0: performance.now(), path: zoomPath([ux, uy, this.h / this.ppm], [x, y - top / (2 * to), this.h / to]), done };
+  }
+
+  step(now: number): boolean {
+    const a = this.anim;
+    if (!a) return false;
+    const t = Math.min(1, (now - a.t0) / a.path.ms), [x, y, w] = a.path(ease(t));
+    this.setCenter(x, y, this.h / w);
+    if (t >= 1) { this.anim = null; a.done?.(); }
+    return true;
+  }
+
+  stop() { this.anim = null; }
 
   screenOf(L: Layer, i: number): [number, number, number] {
     const p = L.points[i], [x, y] = this.toScreen(p.x, p.y);
     return [x, y, (L.size * this.iconScale()) / 2];
   }
 
-  iconScale() {
-    return Math.min(1.25, Math.max(0.8, Math.sqrt(this.ppm / ((Math.min(this.w, this.h) / MAP_M) * 1.5))));
-  }
+  iconScale() { return iconScale(this.ppm, this.w, this.h); }
 
   pick(sx: number, sy: number): Pick | null {
     let best: Pick | null = null, bd = Infinity;
@@ -179,6 +206,7 @@ export class Map2D {
       if (!this.layers.has(L.id) || L.hidden) continue;
       const r = Math.max(10, (L.size * k) / 2 + 2), pts = L.points;
       for (let i = 0; i < pts.length; i++) {
+        if (L.off?.has(i)) continue;
         const [px, py] = this.toScreen(pts[i].x, pts[i].y);
         const d = (px - sx) ** 2 + (py - sy) ** 2;
         if (d < r * r && d <= bd) { bd = d; best = { layer: L.id, index: i }; }
@@ -187,14 +215,31 @@ export class Map2D {
     return best;
   }
 
-  private tile(z: number, x: number, y: number): WebGLTexture | undefined {
-    const key = `${z}/${x}_${y}`;
+  get variant(): '' | 'c' { return this.cutSrc && !this.roofs ? 'c' : ''; }
+
+  patches3d(ids: number[]): ([WebGLTexture, number] | undefined)[] {
+    this.tick++;
+    const kind = this.roofs ? 'roofs' : 'cut', out = ids.map((i) => this.patch(i, kind));
+    this.evictPatches();
+    return out;
+  }
+
+  get hasRoofs() { return !!this.cutSrc || !!this.data.patches?.length; }
+
+  private peek(v: string, z: number, x: number, y: number): WebGLTexture | undefined {
+    const t = this.tiles.get(`${v}${z}/${x}_${y}`);
+    if (t) t.used = this.tick;
+    return t?.tex;
+  }
+
+  private tile(v: '' | 'c', z: number, x: number, y: number): WebGLTexture | undefined {
+    const key = `${v}${z}/${x}_${y}`;
     let t = this.tiles.get(key);
     if (!t) {
       t = { loading: true, z, used: this.tick };
       this.tiles.set(key, t);
       const tt = t;
-      this.src.tile(z, x, y).then((img) => {
+      (v === 'c' ? this.cutSrc! : this.src).tile(z, x, y).then((img) => {
         if (this.disposed || this.tiles.get(key) !== tt) { img.close(); return; }
         tt.tex = texture(this.gl, img);
         img.close();
@@ -211,7 +256,48 @@ export class Map2D {
   }
 
   seed(z: number, x: number, y: number, img: ImageBitmap) {
-    this.tiles.set(`${z}/${x}_${y}`, { tex: texture(this.gl, img), loading: false, z, used: this.tick });
+    this.tiles.set(`${this.variant}${z}/${x}_${y}`, { tex: texture(this.gl, img), loading: false, z, used: this.tick });
+  }
+
+  private patch(i: number, kind: 'cut' | 'roofs'): [WebGLTexture, number] | undefined {
+    const p = this.data.patches![i];
+    let e = this.patchTex.get(i);
+    if (!e) {
+      this.patchTex.set(i, 'loading');
+      shared<Record<'cut' | 'roofs', string>>(`./${p.file}`).then((b) => {
+        if (this.disposed) return;
+        this.patchTex.set(i, { tex: {}, t: 0, used: this.tick, b });
+        this.redraw();
+      }).catch(() => this.patchTex.delete(i));
+      return undefined;
+    }
+    if (e === 'loading') return undefined;
+    e.used = this.tick;
+    const t = e.tex[kind];
+    if (t && t !== 'loading') return [t, e.t];
+    if (!t && e.b) {
+      const ee = e;
+      ee.tex[kind] = 'loading';
+      createImageBitmap(new Blob([fromB64(e.b[kind])], { type: 'image/webp' })).then((img) => {
+        if (this.disposed || this.patchTex.get(i) !== ee) { img.close(); return; }
+        ee.tex[kind] = texture(this.gl, img);
+        img.close();
+        if (!ee.t) ee.t = performance.now();
+        this.redraw();
+      }).catch(() => { delete ee.tex[kind]; });
+    }
+    const other = e.tex[kind === 'cut' ? 'roofs' : 'cut'];
+    return other && other !== 'loading' ? [other, e.t] : undefined;
+  }
+
+  private evictPatches() {
+    if (this.patchTex.size <= KEEP_PATCHES) return;
+    const old = [...this.patchTex].filter(([, e]) => e !== 'loading' && e.used < this.tick).sort((a, b) => (a[1] as PatchTex).used - (b[1] as PatchTex).used);
+    for (const [i, e] of old) {
+      if (this.patchTex.size <= KEEP_PATCHES) break;
+      for (const t of Object.values((e as PatchTex).tex)) if (t && t !== 'loading') this.gl.deleteTexture(t);
+      this.patchTex.delete(i);
+    }
   }
 
   dispose() {
@@ -219,6 +305,8 @@ export class Map2D {
     this.disposed = true;
     for (const t of this.tiles.values()) if (t.tex) gl.deleteTexture(t.tex);
     for (const t of this.overTex.values()) if (t !== 'loading') gl.deleteTexture(t);
+    for (const e of this.patchTex.values()) if (e !== 'loading') for (const t of Object.values(e.tex)) if (t && t !== 'loading') gl.deleteTexture(t);
+    this.patchTex.clear();
     if (this.hazTex) gl.deleteTexture(this.hazTex);
     this.lines?.dispose();
     for (const b of this.buffers) gl.deleteBuffer(b);
@@ -271,13 +359,14 @@ export class Map2D {
     const [x0, y0] = this.toWorld(0, 0);
     const [x1, y1] = this.toWorld(this.w, this.h);
     gl.uniform1f(uAlpha, 1);
+    const v = this.variant, o = v ? '' : 'c';
     for (let z = 0; z <= want; z++) {
       const n = 2 ** z, tm = MAP_M / n;
       const a0 = Math.max(0, Math.floor(x0 / tm)), a1 = Math.min(n - 1, Math.floor(x1 / tm));
       const b0 = Math.max(0, Math.floor(y0 / tm)), b1 = Math.min(n - 1, Math.floor(y1 / tm));
       for (let ty = b0; ty <= b1; ty++) {
         for (let tx = a0; tx <= a1; tx++) {
-          const t = this.tile(z, tx, ty);
+          const t = this.tile(v, z, tx, ty) ?? (this.cutSrc ? this.peek(o, z, tx, ty) : undefined);
           if (!t) continue;
           gl.bindTexture(gl.TEXTURE_2D, t);
           gl.uniform4f(uRect, tx * tm, ty * tm, tm, tm);
@@ -286,6 +375,24 @@ export class Map2D {
       }
     }
     this.evict();
+    const ps = this.data.patches;
+    if (ps) {
+      const now = performance.now(), kind = this.roofs ? 'roofs' : 'cut';
+      for (let i = 0; i < ps.length; i++) {
+        const p = ps[i];
+        if (p.x > x1 || p.y > y1 || p.x + p.w < x0 || p.y + p.h < y0 || Math.min(p.w, p.h) * this.ppm < 48) continue;
+        const e = this.patch(i, kind);
+        if (!e) continue;
+        const a = Math.min(1, (now - e[1]) / FADE_MS);
+        if (a < 1) this.redraw();
+        gl.bindTexture(gl.TEXTURE_2D, e[0]);
+        gl.uniform1f(uAlpha, a);
+        gl.uniform4f(uRect, p.x, p.y, p.w, p.h);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      }
+      gl.uniform1f(uAlpha, 1);
+      this.evictPatches();
+    }
     for (const [name, alpha] of this.overlays) {
       const t = this.overlay(name);
       if (!t) continue;
@@ -310,16 +417,20 @@ export class Map2D {
     }
     if (this.grid) {
       gl.useProgram(this.lineProg);
-      gl.uniform4fv(gl.getUniformLocation(this.lineProg, 'u_view'), view);
-      gl.uniform4f(gl.getUniformLocation(this.lineProg, 'u_color'), 0.24, 0.24, 0.24, 0.24);
       gl.bindVertexArray(this.lineVao);
+      const uv = gl.getUniformLocation(this.lineProg, 'u_view'), uc = gl.getUniformLocation(this.lineProg, 'u_color'), o = 1 / (this.ppm * this.dpr);
+      gl.uniform4fv(uv, [view[0] - o, view[1] - o, view[2], view[3]]);
+      gl.uniform4f(uc, 0, 0, 0, 0.28);
+      gl.drawArrays(gl.LINES, 0, this.lineCount);
+      gl.uniform4fv(uv, view);
+      gl.uniform4f(uc, 0.24, 0.24, 0.24, 0.24);
       gl.drawArrays(gl.LINES, 0, this.lineCount);
     }
     if (this.lines && this.layers.has('exit')) this.lines.draw2d(view, this.w, this.h, this.dpr);
     const k = this.iconScale(), d = this.dpr, m = this.markers;
     if (m.begin2d(view)) {
       for (const L of this.order) if (this.layers.has(L.id) && !L.hidden) m.layer(L.id, L.size * k * d);
-      if (this.pin) m.single(this.pin.x, this.pin.y, 0, this.data.icons.pin, 30 * d);
+      if (this.pin) m.single(this.pin.x, this.pin.y, 0, this.data.icons.pin, 30 * k * d);
       if (this.selected) {
         const L = this.all.find((l) => l.id === this.selected!.layer);
         const p = L?.points[this.selected.index];

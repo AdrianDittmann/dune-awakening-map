@@ -19,6 +19,8 @@ export interface Point {
   desc?: string;
   img?: string;
   dest?: string;
+  who?: number[];
+  quests?: string[];
 }
 
 export interface Rule {
@@ -42,6 +44,8 @@ export interface Layer {
   hidden?: boolean;
   ground?: boolean;
   notes?: [string, string][];
+  off?: Set<number>;
+  people?: boolean;
 }
 
 export interface Resource {
@@ -59,6 +63,11 @@ export interface Resource {
 }
 
 export interface CNpc { n: string; r: string; w: string; x: number; y: number; z: number; h?: string; v?: string; q?: number; at?: string; i: number }
+export interface Person { n: string; r: string; k: string; w: string; x: number; y: number; z: number; i: number; at?: string; h?: string; v?: string; f?: string; qs?: string[]; st?: number }
+export type QPlace = [string, number, number, number | null, string, number, number | null, string, string];
+export type QStep = [number, string, number[], string, string];
+export interface Quest { id: string; t: string; k: string; c: string; d: string; g: string; gp: number[]; s: QStep[]; ep?: number[]; rw?: string[]; ri?: string[]; v?: string }
+export interface Quests { p: QPlace[]; q: Quest[] }
 export interface CItem { id: string; n: string; c: string; s?: number[] }
 export interface Catalog { icon: number; npcs: CNpc[]; items: CItem[] }
 
@@ -70,6 +79,7 @@ export interface Icons {
   pin: number;
   player: number;
   mark?: number;
+  keys?: Record<string, number>;
 }
 
 export interface DDNodes {
@@ -80,15 +90,22 @@ export interface DDNodes {
   fixed: Record<string, string>;
 }
 
+export interface Patch { x: number; y: number; w: number; h: number; file: string; c3?: string }
+
 export interface MapData {
-  world?: 'dd' | 'om' | 'arrakeen' | 'harko';
+  world?: 'dd' | 'om' | 'arrakeen' | 'harko' | 'polar';
   name?: string;
   geo?: string;
   layout?: number;
   layouts?: number[];
   live?: number;
+  last?: number;
+  liveNote?: string;
+  seen?: [number, number, string][];
   size_m: number;
-  tiles: { levels: number; tile: number; ext: string; bundle?: string; drape?: string[]; drapeBundle?: string };
+  tiles: { levels: number; tile: number; ext: string; bundle?: string; cut?: string; drape?: string[]; drapeBundle?: string };
+  patches?: Patch[];
+  cut3d?: { file?: string; mpp: number; soft: number[]; big?: number };
   terrain: { file: string; shape: [number, number]; step_m: number; tiles?: number; grid?: number[]; off?: number[]; land?: number[][]; origin?: number; holes?: string; holes_x0?: number; none?: boolean; fix?: { idx: string; val: string } };
   nodes?: DDNodes;
   index?: Record<string, Record<string, string[]>>;
