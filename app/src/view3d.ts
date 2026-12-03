@@ -1,4 +1,4 @@
-import { program, loadImage, bundleTiles, texture, type TileSource } from './gl';
+import { program, loadImage, bundleTiles, texture, PEEK_GLSL, type TileSource } from './gl';
 import { blob, pngRGB } from './data';
 import { MAP_M, SECTOR_M, Terrain, gridShape, GRID_GLSL, setGrid, HAGGA } from './coords';
 import { MAX_PPM } from './map2d';
@@ -71,11 +71,15 @@ uniform sampler2D u_pt2;
 uniform sampler2D u_pt3;
 uniform vec4 u_pr[4];
 uniform vec4 u_pa;
+uniform mediump sampler2DArray u_nx;
+uniform vec4 u_nf;
+uniform vec4 u_nt[9];
 in vec2 v_uv;
 in vec3 v_nrm;
 in vec3 v_w;
 out vec4 o;
 ${GRID_GLSL}
+${PEEK_GLSL}
 vec3 patched(sampler2D s, vec4 r, float a, vec3 b, vec2 dx, vec2 dy) {
   if (a <= 0.0) return b;
   vec2 q = (v_w.xz - r.xy) / r.zw;
@@ -83,11 +87,23 @@ vec3 patched(sampler2D s, vec4 r, float a, vec3 b, vec2 dx, vec2 dy) {
   vec2 e = min(q, 1.0 - q) * r.zw;
   return mix(b, textureGrad(s, q, dx / r.zw, dy / r.zw).rgb, a * smoothstep(0.0, 8.0, min(e.x, e.y)));
 }
+vec3 nearer(vec3 b, vec2 dx, vec2 dy) {
+  if (u_nf.w <= 0.0) return b;
+  float w = u_nf.w * (1.0 - smoothstep(0.7 * u_nf.z, u_nf.z, distance(v_w.xz, u_nf.xy)));
+  if (w <= 0.0) return b;
+  vec2 q = v_w.xz / u_nf.z, c = floor(q);
+  for (int i = 0; i < 9; i++) {
+    if (u_nt[i].z > 0.0 && u_nt[i].xy == c) return mix(b, textureGrad(u_nx, vec3(q - c, float(i)), dx / u_nf.z, dy / u_nf.z).rgb, w * u_nt[i].z);
+  }
+  return b;
+}
 void main() {
+  if (peeked(v_w)) discard;
   vec2 hs = vec2(textureSize(u_hole, 0));
   if (hs.x > 1.0 && texture(u_hole, ((v_w.xz - u_hf.x) * (hs - 1.0) / u_hf.y + 0.5) / hs).r > 0.5) discard;
   vec3 base = texture(u_tex, v_uv).rgb;
   vec2 dx = dFdx(v_w.xz), dy = dFdy(v_w.xz);
+  base = nearer(base, dx, dy);
   base = patched(u_pt0, u_pr[0], u_pa.x, base, dx, dy);
   base = patched(u_pt1, u_pr[1], u_pa.y, base, dx, dy);
   base = patched(u_pt2, u_pr[2], u_pa.z, base, dx, dy);
@@ -145,8 +161,9 @@ function view(e: number[], yaw: number, pitch: number): M4 {
 }
 const dot = (a: number[], b: number[]) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 const cross = (a: number[], b: number[]) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
-const FOV = 0.75, TAN = Math.tan(FOV / 2), TAU = Math.PI * 2, MIN_DIST = 40, FOV_TOP = 0.2, PATCH_NEAR = 4000;
+const FOV = 0.75, TAN = Math.tan(FOV / 2), TAU = Math.PI * 2, MIN_DIST = 40, FOV_TOP = 0.2, PATCH_NEAR = 4000, NEAR_LAYERS = 9, NEAR_FADE = 250;
 export const TOP = Math.PI / 2;
+const HOME_PITCH = 0.62;
 export type Cam = [number, number, number, number, number, number, number];
 const smooth = (a: number, b: number, x: number) => { const t = Math.min(Math.max((x - a) / (b - a), 0), 1); return t * t * (3 - 2 * t); };
 
@@ -186,6 +203,14 @@ export class View3D {
   private tProg!: WebGLProgram;
   private hTex!: WebGLTexture;
   private drape!: WebGLTexture;
+  private nearTex: WebGLTexture | null = null;
+  private nearKey: string[] = Array(NEAR_LAYERS).fill('');
+  private nearAt = new Float64Array(NEAR_LAYERS);
+  private nearWant = new Set<string>();
+  private nearBusy = new Set<string>();
+  private nearMip = false;
+  private nearCell = '';
+  private nearNt = new Float32Array(NEAR_LAYERS * 4);
   private holeTex!: WebGLTexture;
   private idx: WebGLBuffer | null = null;
   private instTex: WebGLTexture | null = null;
@@ -197,7 +222,11 @@ export class View3D {
   private eye = [0, 0, 0];
   readonly geo: Geo;
   private disposed = false;
-  private anim: { t0: number; path: Path; z0: number; z1: number; yaw0: number; yaw1: number; p0: number; w0: number; done?: () => void } | null = null;
+  private anim: { t0: number; path: Path; z0: number; z1: number; yaw0: number; yaw1: number; p0: number; p1: number; w0: number; done?: () => void } | null = null;
+  private peekAt: number[] | null = null;
+  private peekKey = '';
+  private peekA = 0;
+  private peekT = 0;
 
   constructor(private gl: WebGL2RenderingContext, private data: MapData, private terrain: Terrain, private all: Layer[], private markers: Markers, private src: TileSource, private redraw: () => void) {
     this.geo = new Geo(gl);
@@ -339,6 +368,7 @@ export class View3D {
     if (!this.inited) return;
     gl.deleteTexture(this.hTex);
     gl.deleteTexture(this.drape);
+    if (this.nearTex) gl.deleteTexture(this.nearTex);
     gl.deleteTexture(this.holeTex);
     gl.deleteTexture(this.ovTex);
     if (this.hazTex) gl.deleteTexture(this.hazTex);
@@ -369,6 +399,80 @@ export class View3D {
     for (let k = 0; k < 4; k++) gl.uniform1i(gl.getUniformLocation(this.tProg, `u_pt${k}`), 9 + k);
     gl.uniform4fv(gl.getUniformLocation(this.tProg, 'u_pr'), pr);
     gl.uniform4fv(gl.getUniformLocation(this.tProg, 'u_pa'), pa);
+    gl.activeTexture(gl.TEXTURE0);
+  }
+
+  private nearFocus(): number[] {
+    const e = this.eye, th = this.tanHalf(), cp = Math.cos(this.pitch), px = (2 * th) / (this.h * this.dpr);
+    const X = [Math.cos(this.yaw), 0, -Math.sin(this.yaw)], Z = [cp * Math.sin(this.yaw), Math.sin(this.pitch), cp * Math.cos(this.yaw)], Y = cross(Z, X);
+    const d = [0, 1, 2].map((i) => Y[i] * -0.4 * th - Z[i]);
+    const gh = this.eyeAt ? this.ground(e[0], e[2]) : Number.isFinite(this.tz) ? this.tz : this.ground(this.tx, this.ty), agl = Math.max(e[1] - gh, 1);
+    if (d[1] > -1e-3) return [e[0], e[2], agl * px];
+    const t = Math.min(agl / -d[1], MAP_M * 2);
+    return [e[0] + d[0] * t, e[2] + d[2] * t, t * Math.hypot(d[0], d[1], d[2]) * px];
+  }
+
+  private nearLoad(want: string[]) {
+    const gl = this.gl, T = this.data.tiles, z = T.levels - 1, own = new Set(T.drape3), src = T.drape3Bundle ? bundleTiles(T.drape3Bundle) : null;
+    if (!this.nearTex) {
+      this.nearTex = gl.createTexture()!;
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.nearTex);
+      gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1 + Math.log2(T.tile), gl.RGBA8, T.tile, T.tile, NEAR_LAYERS);
+      gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    }
+    this.nearWant = new Set(want);
+    for (const key of want) {
+      if (this.nearKey.includes(key) || this.nearBusy.has(key)) continue;
+      this.nearBusy.add(key);
+      const [x, y] = key.split('_').map(Number);
+      (src && own.has(key) ? src.tile(z, x, y) : this.src.tile(z, x, y)).then((img) => {
+        this.nearBusy.delete(key);
+        const free = this.nearKey.indexOf(''), i = free >= 0 ? free : this.nearKey.findIndex((k) => !this.nearWant.has(k));
+        if (!this.disposed && this.nearTex && this.nearWant.has(key) && !this.nearKey.includes(key) && i >= 0) {
+          gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.nearTex);
+          gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, i, T.tile, T.tile, 1, gl.RGBA, gl.UNSIGNED_BYTE, img);
+          this.nearKey[i] = key;
+          this.nearAt[i] = performance.now();
+          this.nearNt.set([x, y, 0, 0], i * 4);
+          this.nearMip = true;
+          this.redraw();
+        }
+        img.close();
+      }, () => this.nearBusy.delete(key));
+    }
+  }
+
+  private bindNear() {
+    const gl = this.gl, T = this.data.tiles, n = 1 << (T.levels - 1), size = MAP_M / n, nf = [0, 0, size, 0], nt = this.nearNt;
+    if (T.drape3 && !this.data.terrain.none) {
+      const [fx, fy, mpp] = this.nearFocus(), k = 1 - smooth(2, 3, mpp);
+      if (k > 0) {
+        const cx = Math.min(Math.max(Math.floor(fx / size), 0), n - 1), cy = Math.min(Math.max(Math.floor(fy / size), 0), n - 1), cell = `${cx}_${cy}`;
+        if (cell !== this.nearCell) {
+          const want: string[] = [];
+          for (let y = cy - 1; y <= cy + 1; y++) for (let x = cx - 1; x <= cx + 1; x++) if (x >= 0 && y >= 0 && x < n && y < n) want.push(`${x}_${y}`);
+          this.nearCell = cell;
+          this.nearLoad(want);
+        }
+        nf[0] = fx; nf[1] = fy; nf[3] = k;
+      }
+    }
+    const now = performance.now();
+    for (let i = 0; i < NEAR_LAYERS; i++) {
+      if (!this.nearKey[i]) continue;
+      const a = Math.min(1, (now - this.nearAt[i]) / NEAR_FADE);
+      if (a < 1 && nf[3] > 0) this.redraw();
+      nt[i * 4 + 2] = a;
+    }
+    gl.activeTexture(gl.TEXTURE13);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.nearTex);
+    if (this.nearMip && this.nearTex) { gl.generateMipmap(gl.TEXTURE_2D_ARRAY); this.nearMip = false; }
+    gl.uniform1i(gl.getUniformLocation(this.tProg, 'u_nx'), 13);
+    gl.uniform4fv(gl.getUniformLocation(this.tProg, 'u_nf'), nf);
+    gl.uniform4fv(gl.getUniformLocation(this.tProg, 'u_nt'), nt);
     gl.activeTexture(gl.TEXTURE0);
   }
 
@@ -508,11 +612,42 @@ export class View3D {
     this.tz = s / 25;
   }
 
-  flyTo(x: number, y: number, z: number | undefined, ppm: number, done?: () => void, top = 0) {
+  flyTo(x: number, y: number, z: number | undefined, ppm: number, done?: () => void, top = 0, right = 0) {
     this.eyeAt = null;
     const d1 = this.distFor(ppm), z0 = Number.isFinite(this.tz) ? this.tz : this.terrain.at(this.tx, this.ty), z1 = z ?? this.terrain.at(x, y);
-    const path = zoomPath([this.tx, this.ty, 2 * this.dist * TAN], [x, y - (top * d1 * TAN) / this.h, 2 * d1 * TAN]);
-    this.anim = { t0: performance.now(), path, z0, z1, yaw0: this.yaw, yaw1: Math.round(this.yaw / TAU) * TAU, p0: this.pitch, w0: this.wide, done };
+    const path = zoomPath([this.tx, this.ty, 2 * this.dist * TAN], [x + (right * d1 * TAN) / this.h, y - (top * d1 * TAN) / this.h, 2 * d1 * TAN]);
+    this.anim = { t0: performance.now(), path, z0, z1, yaw0: this.yaw, yaw1: Math.round(this.yaw / TAU) * TAU, p0: this.pitch, p1: TOP, w0: this.wide, done };
+  }
+
+  private fitHome(): [number, number] {
+    const keep = this.cam(), vp = this.vp, eye = this.eye, m = 20;
+    const L = this.inset + m, T = m, R = this.w - m, B = this.h - this.insetBottom - m, x = MAP_M / 2;
+    const rim: number[][] = [];
+    for (let k = 0; k <= 8; k++) { const t = (k / 8) * MAP_M; rim.push([t, 0], [t, MAP_M], [0, t], [MAP_M, t]); }
+    const fits = (y: number, d: number) => {
+      [this.tx, this.ty, this.tz, this.dist, this.yaw, this.pitch, this.wide] = [x, y, this.ground(x, y), d, 0, HOME_PITCH, 0];
+      this.vp = this.matrix();
+      return rim.every(([px, py]) => { const [sx, sy, w] = this.project(px, py, this.ground(px, py)); return w > 0 && sx >= L && sx <= R && sy >= T && sy <= B; });
+    };
+    let best: [number, number] = [MAP_M / 2, this.maxDist()];
+    for (let k = -8; k <= 8; k++) {
+      const y = MAP_M / 2 + (k / 40) * MAP_M;
+      let lo = this.minDist(), hi = best[1];
+      if (!fits(y, hi)) continue;
+      for (let i = 0; i < 24; i++) { const mid = (lo + hi) / 2; if (fits(y, mid)) hi = mid; else lo = mid; }
+      if (hi < best[1]) best = [y, hi];
+    }
+    [this.tx, this.ty, this.tz, this.dist, this.yaw, this.pitch, this.wide] = keep;
+    this.vp = vp; this.eye = eye;
+    return best;
+  }
+
+  home(done?: () => void) {
+    this.eyeAt = null;
+    const [y, d1] = this.fitHome(), x = MAP_M / 2;
+    const z0 = Number.isFinite(this.tz) ? this.tz : this.terrain.at(this.tx, this.ty), z1 = this.ground(x, y);
+    const path = zoomPath([this.tx, this.ty, 2 * this.dist * TAN], [x, y, 2 * d1 * TAN]);
+    this.anim = { t0: performance.now(), path, z0, z1, yaw0: this.yaw, yaw1: Math.round(this.yaw / TAU) * TAU, p0: this.pitch, p1: HOME_PITCH, w0: this.wide, done };
   }
 
   groundAt(sx: number, sy: number): [number, number, number] | null {
@@ -536,12 +671,41 @@ export class View3D {
     return null;
   }
 
+  private target(): number[] | null {
+    if (this.eyeAt) return null;
+    const s = this.selected;
+    if (s) {
+      const p = this.all.find((l) => l.id === s.layer)?.points[s.index];
+      if (p) return [p.x, p.y, p.z ?? this.terrain.at(p.x, p.y)];
+    }
+    return this.pin && this.pin.z !== undefined ? [this.pin.x, this.pin.y, this.pin.z] : null;
+  }
+
+  private peekStep(now: number): boolean {
+    const t = this.target(), key = t ? t.join(',') : '';
+    const dt = this.peekT ? Math.min(now - this.peekT, 100) : 16;
+    this.peekT = now;
+    if (key !== this.peekKey && this.peekA <= 0) { this.peekKey = key; this.peekAt = t; }
+    const goal = t && key === this.peekKey ? 1 : 0;
+    if (this.peekA === goal) return false;
+    this.peekA = goal ? Math.min(1, this.peekA + dt / 260) : Math.max(0, this.peekA - dt / 180);
+    return true;
+  }
+
+  private peek(): number[] {
+    const p = this.peekAt;
+    if (!p || this.peekA <= 0) return [0, 0, 0, 0];
+    const d = Math.hypot(this.eye[0] - p[0], this.eye[1] - p[2], this.eye[2] - p[1]);
+    return [p[0], p[2], p[1], Math.min(40, Math.max(3, d * 0.1)) * ease(this.peekA)];
+  }
+
   step(now: number): boolean {
+    const peek = this.peekStep(now);
     const a = this.anim;
-    if (!a) return false;
+    if (!a) return peek;
     const t = Math.min(1, (now - a.t0) / a.path.ms), u = ease(t), [x, y, w] = a.path(u);
     this.tx = x; this.ty = y; this.dist = w / (2 * TAN); this.tz = a.z0 + (a.z1 - a.z0) * u;
-    this.yaw = a.yaw0 + (a.yaw1 - a.yaw0) * u; this.pitch = a.p0 + (TOP - a.p0) * u; this.wide = a.w0 * (1 - u);
+    this.yaw = a.yaw0 + (a.yaw1 - a.yaw0) * u; this.pitch = a.p0 + (a.p1 - a.p0) * u; this.wide = a.w0 * (1 - u);
     this.clearGround();
     if (t >= 1) { this.anim = null; a.done?.(); }
     return true;
@@ -678,6 +842,8 @@ export class View3D {
     gl.uniform2f(gl.getUniformLocation(this.tProg, 'u_hg'), this.terrain.step, this.terrain.n);
     gl.uniform2f(gl.getUniformLocation(this.tProg, 'u_hf'), this.data.terrain.holes_x0 ?? 0, (this.terrain.n - 1) * this.terrain.step);
     gl.uniform3fv(gl.getUniformLocation(this.tProg, 'u_eye'), this.eye);
+    const peek = this.peek();
+    gl.uniform4fv(gl.getUniformLocation(this.tProg, 'u_peek'), peek);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.hTex);
     gl.uniform1i(gl.getUniformLocation(this.tProg, 'u_h'), 0);
@@ -701,6 +867,7 @@ export class View3D {
     setGrid(gl, this.tProg, gs, MAP_M);
     gl.uniform1f(gl.getUniformLocation(this.tProg, 'u_flat'), flat);
     this.bindPatches();
+    this.bindNear();
     gl.bindVertexArray(this.emptyVao);
     const lod = this.lod;
     if (lod && !this.data.terrain.none) {
@@ -725,6 +892,7 @@ export class View3D {
     this.geo.flat = flat;
     this.geo.grid = gs;
     this.geo.cut = this.cutFor();
+    this.geo.peek = peek;
     this.geo.fog = fog;
     this.geo.draw(this.vp, this.eye, this.h / (2 * this.tanHalf()), MAP_M, gd);
     if (this.lines && this.layers.has('exit') && !this.data.terrain.none) {

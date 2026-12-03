@@ -1,7 +1,11 @@
 import { gridRef, parseGrid, sectorName, sectorCorner, sectorBox, MAP_M, SECTOR_M, HAGGA, POLAR, DEEP } from './coords';
-import type { Catalog, CItem, CNpc, Icons, Layer, MapData, Person, Point, QPlace, QStep, Quest, Quests, Resource } from './types';
+import type { Catalog, ChainRow, CItem, CNpc, Icons, Layer, MapData, Person, Point, QPlace, QStep, Quest, Quests, Req, Resource } from './types';
 import { hazardAt } from './hazard';
 import { readLog, saveSeen, day, clock, type Visit } from './ddlog';
+import { ACTS, HELD, binds, bind, chord, isMod, norm, keyName, first, resetKeys, isDefault, readLayout, type Act } from './keys';
+import { markCount, MAX_FILE } from './marks';
+import * as mf from './markfile';
+import { isDone, setDone, stateOf, onProgress, needs, closers, unlocks, type QState } from './progress';
 
 export type WorldName = 'hagga' | 'dd' | 'om' | 'arrakeen' | 'harko' | 'polar';
 
@@ -14,6 +18,7 @@ export interface UIHooks {
   select(layer: string, index: number, fly: boolean): void;
   pin(x: number, y: number, fly: boolean, z?: number, box?: number[]): void;
   fit(id: string): void;
+  frame(ps: { x: number; y: number; z?: number }[]): void;
   unmark(): void;
   saveMark(name: string, index: number): void;
   npc(index: number): void;
@@ -26,6 +31,9 @@ export interface UIHooks {
   points(id: string): void;
   place(pi: number, qi: number, si: number): void;
   quests(): Promise<Quests>;
+  reset(): void;
+  marksChanged(): void;
+  redraw(): void;
 }
 
 export interface UIState { zones?: string[]; grid?: boolean; scroll?: number[]; card?: string; q?: string }
@@ -34,14 +42,15 @@ const DEFAULT_ON = new Set(['trade', 'outpost', 'fortress', 'wreck', 'ecolab', '
 const DEFAULT_ON_DD = new Set(['taxi', 'wreck', 'ecolab', 'spicem', 'spicel', 'quickcave', 'arrive', 'exit']);
 const DEFAULT_ON_OM = new Set(['gate', 'poi', 'landing']);
 const DEFAULT_ON_POLAR = new Set(['trade', 'outpost', 'wreck', 'dungeon', 'poi', 'cave', 'mines', 'arrive', 'exit']);
-const GROUP_ORDER = ['Overland', 'Locations', 'NPCs', 'Dynamic events', 'Hazards', 'Survival', 'Collectibles', 'Travel'];
-const LAYER_ORDER = ['taxi', 'trade', 'dungeon', 'outpost', 'camp', 'fortress', 'wreck', 'ecolab', 'cave', 'altar', 'control', 'vendor', 'quarter', 'house', 'trainer', 'giver', 'questnpc', 'crash', 'spice', 'spicem', 'spicel', 'flour', 'quickcave', 'mines', 'traps', 'heat', 'lore', 'intel', 'arrive', 'exit', 'desert', 'rock', 'slot', 'orni', 'buggy', 'npc', 'contract', 'loot'];
+const GROUP_ORDER = ['Overland', 'Locations', 'NPCs', 'Dynamic events', 'Hazards', 'Survival', 'Collectibles', 'Containers', 'Travel'];
+const ALIAS: Record<string, string[]> = { crate: ['chests', 'crates', 'loot', 'ammo', 'medical'], rare: ['rare chests', 'unique loot', 'schematics', 'ultra-rare'], weapons: ['weapon racks'], water: ['water taps'], machine: ['refineries', 'fabricators', 'vehicle wrecks'], corpse: ['bodies', 'dead'] };
+const LAYER_ORDER = ['taxi', 'trade', 'dungeon', 'outpost', 'camp', 'fortress', 'wreck', 'ecolab', 'cave', 'altar', 'control', 'vendor', 'quarter', 'house', 'trainer', 'giver', 'questnpc', 'crash', 'spice', 'spicem', 'spicel', 'flour', 'quickcave', 'mines', 'traps', 'heat', 'lore', 'intel', 'arrive', 'exit', 'desert', 'rock', 'slot', 'orni', 'buggy', 'npc', 'contract', 'rare', 'crate', 'weapons', 'water', 'machine', 'corpse'];
 const SCHOOL: Record<string, string> = { TrainerMentat: 'Mentat trainer', TrainerSwordmaster: 'Swordmaster trainer', TrainerBeneGesserit: 'Bene Gesserit trainer', TrainerPlanetologist: 'Planetologist trainer', TrainerTrooper: 'Trooper trainer' };
 const SINGULAR: Record<string, string> = {
   trade: 'Trading post', outpost: 'Enemy outpost', camp: 'Enemy camp', fortress: 'Fortress', wreck: 'Shipwreck', ecolab: 'Imperial Testing Station',
   cave: 'Cave', altar: 'Cave altar', control: 'Control point', house: 'House representative', quarter: 'Quartermaster', crash: 'Crashed-ship site',
   spice: 'Small spice field', flour: 'Flour sand field', treasure: 'Treasure hotspot', desert: 'Desert encounter slot', rock: 'Rock-island encounter slot', orni: 'Ornithopter spawn slot',
-  buggy: 'Buggy spawn slot', npc: 'NPC spawn point', contract: 'Contract target', loot: 'Loot spawner',
+  buggy: 'Buggy spawn slot', npc: 'NPC spawn point', contract: 'Contract target', crate: 'Container', rare: 'Rare container', weapons: 'Weapon locker', water: 'Water cistern', machine: 'Machine or wreck', corpse: 'Lootable corpse',
   taxi: 'Taxi service', spicem: 'Medium spice field', spicel: 'Large spice field', arrive: 'Overland arrival', exit: 'Exit to the overland map', quickcave: 'Quicksand in a cave',
   gate: 'Entry gate', landing: 'Exit landing', poi: 'Overland place',
   vendor: 'Vendor', trainer: 'Trainer', giver: 'Contract giver', questnpc: 'Quest NPC',
@@ -79,7 +88,7 @@ const ZONE_NOTES: Record<string, [string, string][]> = {
 const loot = (t: number) => `tier ${t} · 4 resource rolls, ${t === 6 ? '1-3 tier 6 components, 5-15' : '3-9'} Opafire Gems, 33% an item, 5% a jackpot`;
 const pct = (c: number) => `${Math.max(1, Math.round(c * 100))}%`;
 const HIDE = /^(PH_|LOC_DEPRECATED)|DEPRECATED/;
-const sideOf = (q: Quest) => q.v === 'Atreides' || q.v === 'Harkonnen' ? q.v : /Atreides/.test(q.c) ? 'Atreides' : /Harkonnen/.test(q.c) ? 'Harkonnen' : '';
+const sideOf = (q: Quest) => q.v === 'Atreides' || q.v === 'Harkonnen' ? q.v : /\bAtreides\b/.test(q.c) ? 'Atreides' : /\bHarkonnen\b/.test(q.c) ? 'Harkonnen' : '';
 const SMALL = new Set(['a', 'an', 'and', 'as', 'at', 'by', 'for', 'from', 'in', 'of', 'on', 'or', 'the', 'to', 'with']);
 const tcase = (t: string) => /[a-z]/.test(t) ? t : t.toLowerCase().split(' ').map((w, k) => k && SMALL.has(w) ? w : w.replace(/(^|[-"(])([a-z])/g, (_, a: string, b: string) => a + b.toUpperCase())).join(' ');
 const clean = (t: string) => tcase(t.replace(/^(LOC_|PH_)/, '').replace(/"([^"]+)"/g, '“$1”')).replace(/\b[A-Z][A-Z'’-]+(?:\s+[A-Z][A-Z'’-]*)*\b/g, (m) => m.length < 4 || /^[IVXLC]+$/.test(m) ? m : tcase(m));
@@ -92,6 +101,15 @@ const WHERE: Record<string, string> = { r: 'From the contract menu', u: 'Not in 
 const CHEV = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6.25 4.5 9.75 8l-3.5 3.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 const XMARK = '<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>';
 const phone = () => window.matchMedia('(max-width: 720px)').matches;
+const TABS_KEY = 'dune-map-tabs';
+const PREFS = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.75 5h5.5M11.75 5h1.5M2.75 11h1.5M7.75 11h5.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><circle cx="10" cy="5" r="1.75" fill="none" stroke="currentColor" stroke-width="1.4"/><circle cx="6" cy="11" r="1.75" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>';
+const FRAME = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.75 6.25v-3.5h3.5M9.75 2.75h3.5v3.5M13.25 9.75v3.5h-3.5M6.25 13.25h-3.5v-3.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+const tabsOpen = (): Record<string, boolean> => { try { const v = JSON.parse(localStorage.getItem(TABS_KEY) ?? '{}'); return v && typeof v === 'object' ? v : {}; } catch { return {}; } };
+const finePointer = () => window.matchMedia('(hover: hover) and (pointer: fine)').matches;
+const STATE: Record<QState, string> = { done: 'Done', open: 'Available', locked: 'Locked', closed: 'Closed', off: 'Off in the game files' };
+const CAT_ORDER = ['Main story', 'Side quest', 'Faction journey', 'Trainer journey', 'DLC journey', 'Landsraad task', 'Contract · Hagga Basin', 'Encounter contract', 'Trainer contract', 'Atreides contract', 'Harkonnen contract', 'Contract · Polar Cap', 'Contract · Arrakeen', 'Contract · Harko Village', 'Contract', 'Event contract · Halloween 2026'];
+const plural = (c: string) => c === 'Main story' ? c : c === 'Contract' ? 'Other contracts' : c.split(' · ').map((x, k) => (k ? x : `${x}s`)).join(' · ');
+const saveTabs = (o: Record<string, boolean>) => { try { localStorage.setItem(TABS_KEY, JSON.stringify(o)); } catch { /* storage blocked */ } };
 let fontEpoch = 0;
 document.fonts?.addEventListener?.('loadingdone', () => { fontEpoch++; });
 let kb = 0, visits: Visit[] | null = null;
@@ -131,6 +149,16 @@ function loadTrack(): Track {
   } catch { return { counts: {}, done: {}, hist: [] }; }
 }
 
+function spans(n: number[]): string {
+  const out: string[] = [];
+  for (let i = 0; i < n.length;) {
+    let j = i;
+    while (j + 1 < n.length && n[j + 1] === n[j] + 1) j++;
+    if (j - i >= 2) { out.push(`${n[i]}–${n[j]}`); i = j + 1; } else out.push(String(n[i++]));
+  }
+  return out.length > 4 ? `${out.slice(0, 3).join(',')}…` : out.join(',');
+}
+
 export class UI {
   private card: HTMLElement;
   private readout: HTMLElement;
@@ -152,12 +180,18 @@ export class UI {
   private qWait: Promise<Quests> | null = null;
   private itemTok = 0;
   private cardKey = '';
+  private opened = 0;
   private labelBox: [number, number][] | null = null;
   private labelOrder: number[] | null = null;
   private labelAt: ([number, number, number] | null)[] | null = null;
   private gridBox: [number, number][] | null = null;
   private boxEpoch = -1;
   private roShape = '';
+  private qShown: [number, number, number] | null = null;
+  private unlockIx: number[][] | null = null;
+  private routeEl!: HTMLElement;
+  private routePins: { x: number; y: number; z: number | null; nos: number[]; on: boolean; el: HTMLElement }[] = [];
+  private offProgress: () => void = () => {};
 
   constructor(private root: HTMLElement, private data: MapData, private hooks: UIHooks) {
     this.atlas = new URL(data.icons.file, document.baseURI).href;
@@ -175,25 +209,31 @@ export class UI {
     const w0 = data.world ?? 'hagga';
     const worlds = `<div class="worlds">${[['hagga', 'Hagga Basin'], ['dd', 'Deep Desert'], ['polar', 'Polar Cap'], ['om', 'Overland'], ['arrakeen', 'Arrakeen'], ['harko', 'Harko Village']].map(([k, nm]) => `<button data-world="${k}"${k === w0 ? ' class="on"' : ''}>${nm}</button>`).join('')}</div>`;
     const layouts = dd && data.layouts ? `<div class="kicker sub lay"><span>Weekly layout</span><button class="why" data-why>How it changes</button></div><div class="layouts">${data.layouts.map((n) => `<button data-layout="${n}" class="${n === data.layout ? 'on' : ''}${n === data.live ? ' live' : n === data.last ? ' last' : ''}"${n === data.live || n === data.last ? ` title="${esc(data.liveNote ?? '')}"` : ''}>${n + 1}</button>`).join('')}</div>` : '';
-    let html = `<div class="gridlabels"></div><div class="maplabels"></div><div class="flash" hidden></div><aside class="panel"><header><div class="kicker">Dune: Awakening</div>${worlds}${layouts}</header>
+    let html = `<div class="gridlabels"></div><div class="maplabels"></div><div class="route"></div><div class="flash" hidden></div><aside class="panel"><header><div class="kicker">Dune: Awakening</div>${worlds}${layouts}</header>
       <div class="search"><div class="grab" aria-hidden="true"><i></i></div><input type="search" placeholder="${dd ? 'Search or enter sectors' : om ? 'Search places' : hub ? 'Search NPCs, items, quests' : 'Search places, NPCs, quests'}" spellcheck="false" autocomplete="off" enterkeyhint="search"></div>${om ? '' : '<form class="at"><div class="box"><input name="e" inputmode="decimal" placeholder="East" aria-label="East, metres" autocomplete="off"><input name="s" inputmode="decimal" placeholder="South" aria-label="South, metres" autocomplete="off"><input name="z" inputmode="decimal" placeholder="Height" aria-label="Height, metres; empty follows the ground" autocomplete="off"></div><button aria-label="Pin this position">Pin</button></form>'}<div class="results"></div><div class="scroll">`;
     html += `<section class="mine" hidden><h2>Saved</h2>${this.row('data-layer="mine"', this.icon(data.icons.mark ?? data.icons.pin), 'My markers', '0', true)}</section>`;
-    const roofs = data.tiles.cut || data.patches?.length ? this.row('data-roofs="1"', '<span class="swatch roofs"></span>', 'Roofs', '', hooks.roofs) : '';
+    const roofs = data.tiles.cut ? this.row('data-roofs="1"', '<span class="swatch roofs"></span>', 'Roofs', '', hooks.roofs) : '';
     const mapRows = (!om && isGridded(data.world) ? this.row('data-grid="1"', '<span class="swatch grid"></span>', 'Grid', '', true) : '') + roofs;
     if (mapRows) html += section('Map', mapRows);
     for (const g of GROUP_ORDER) if (byGroup.has(g)) html += section(g, g === 'NPCs' ? peopleRows(byGroup.get(g)!) : layerRows(byGroup.get(g)!));
     if (data.resources.length) html += section('Resources', data.resources.map((r) => this.row(`data-res="${r.id}"`, this.icon(r.icon), resLabel(r), '', false)).join(''));
-    if (!om && !hub && data.tracker.length) html += `<section class="tracker"><h2><span>10,000 of each</span><span class="tools"><button class="undo" hidden>Undo</button><span class="done"></span></span></h2>${data.tracker.map((t) =>
-      `<div class="trow" data-id="${t.id}">${this.icon(t.icon)}<span class="name">${esc(t.name)}</span><input class="amt" inputmode="numeric" enterkeyhint="done" aria-label="Add ${esc(t.name)}"><button class="tick" aria-label="${esc(t.name)} done" aria-pressed="false"></button><span class="bar"><i></i></span></div>`).join('')}</section>`;
     const zones = om || hub ? '' : Object.entries(ZONES[zoneKey(data.world)] ?? {})
       .filter(([id]) => !id.startsWith('haz:') || !!data.hazards)
       .map(([id, name]) => this.row(`data-overlay="${id}"`, swatch(id), name, '', ZONE_ON.has(id))).join('');
     if (zones) html += section('Zones', zones);
     const advG = [...byGroup.entries()].filter(([g]) => !GROUP_ORDER.includes(g));
     const adv = advG.length === 1 ? layerRows(advG[0][1]) : advG.map(([g, ls]) => section(g, layerRows(ls))).join('');
-    html += `${adv ? `<details class="advanced"><summary><span>Advanced</span>${CHEV}</summary>${adv}</details>` : ''}</div></aside>
-      <div class="mode"${om || (hub && !data.geo) ? ' hidden' : ''}><div class="seg"><button data-mode="2d" class="on">2D</button><button data-mode="3d">3D</button><button data-fly title="Flight mode · Ctrl+F">Fly</button></div></div>
-      <div class="cross" hidden></div><div class="hint" hidden><b>WASD</b> move<i></i><b>Space</b> up<i></i><b>Ctrl</b> down<i></i><b>Shift</b> faster<i></i><b>Esc</b> exit</div>
+    const open = tabsOpen();
+    const tab = (id: string, title: string, body: string, tools = '') => `<details class="tab ${id}" data-tab="${id}"${open[id] ? ' open' : ''}><summary><span>${title}</span><span class="tools">${tools}${CHEV}</span></summary>${body}</details>`;
+    html += tab('quests', 'Quests', '<div class="tbody qlog"></div>', '<span class="qcount"></span>');
+    if (!om && !hub && data.tracker.length) html += tab('tracker', '10,000 of each', data.tracker.map((t) =>
+      `<div class="trow" data-id="${t.id}">${this.icon(t.icon)}<span class="name">${esc(t.name)}</span><input class="amt" inputmode="numeric" enterkeyhint="done" aria-label="Add ${esc(t.name)}"><button class="tick" aria-label="${esc(t.name)} done" aria-pressed="false"></button><span class="bar"><i></i></span></div>`).join(''), '<button class="undo" hidden>Undo</button><span class="done"></span>');
+    html += tab('file', 'Marker file', `<div class="tbody"><p class="fnote">Open merges one or more marker files into yours. Save writes all your markers to one file.</p><div class="fact"><button data-fopen>Open</button><button data-fsave>Save</button>${mf.canShare() ? '<button data-fshare>Share</button>' : ''}</div><p class="fres" aria-live="polite"></p></div>`, '<span class="fcount"></span>');
+    if (finePointer()) html += tab('keys', 'Settings', `<div class="tbody keys">${ACTS.map(([a, label]) => `<div class="krow"><span class="name">${label}</span><button class="kb" data-kb="${a}|0"></button><button class="kb" data-kb="${a}|1"></button></div>`).join('')}<div class="kfoot"><button class="kreset">Reset keys</button></div></div>`);
+    if (adv) html += tab('advanced', 'Advanced', adv);
+    html += `</div></aside>
+      <div class="mode"><div class="seg"${om || (hub && !data.geo) ? ' hidden' : ''}><button data-mode="2d" class="on">2D</button><button data-mode="3d">3D</button><button data-fly>Fly</button></div><button class="reset" aria-label="Reset view">${FRAME}</button>${finePointer() ? `<button class="prefs" aria-label="Settings" title="Settings">${PREFS}</button>` : ''}</div>
+      <div class="cross" hidden></div><div class="hint" hidden></div>
       <div class="card" hidden></div><div class="readout"></div><div class="tip" hidden></div>`;
     root.innerHTML = html;
     this.card = root.querySelector('.card')!;
@@ -202,6 +242,11 @@ export class UI {
     this.input = root.querySelector<HTMLInputElement>('.search input')!;
     this.tipEl = root.querySelector('.tip')!;
     this.flashEl = root.querySelector('.flash')!;
+    this.routeEl = root.querySelector('.route')!;
+    this.routeEl.addEventListener('click', (e) => {
+      const t = (e.target as HTMLElement).closest<HTMLElement>('button');
+      if (t) this.act({ ...t.dataset });
+    });
     const wb = root.querySelector<HTMLElement>('.worlds')!;
     new ResizeObserver(() => this.fitWorlds(wb)).observe(wb);
     void document.fonts?.ready.then(() => this.fitWorlds(wb));
@@ -209,6 +254,9 @@ export class UI {
     panel.addEventListener('scroll', () => panel.classList.toggle('scrolled', panel.scrollTop > 0), { passive: true });
     this.sheet(panel);
     this.initTracker();
+    this.initTabs();
+    root.querySelector('.reset')!.addEventListener('click', () => hooks.reset());
+    root.querySelector('.prefs')?.addEventListener('click', () => this.showTab('keys'));
     const gl = root.querySelector('.gridlabels')!;
     const n = om ? 0 : Math.round(MAP_M / SECTOR_M);
     for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) {
@@ -395,6 +443,9 @@ export class UI {
     cross.hidden = !on;
     hint.hidden = true;
     if (on) {
+      const mv = (['fwd', 'left', 'back', 'right'] as Act[]).map(first), one = mv.every((k) => k.length === 1);
+      const bits: [string, string][] = [[one ? mv.join('') : mv.filter(Boolean).join(' '), 'move'], [first('up'), 'up'], [first('down'), 'down'], [first('fast'), 'faster'], ['Esc', 'exit']];
+      hint.innerHTML = bits.filter(([k]) => k).map(([k, w]) => `<b>${esc(k)}</b> ${w}`).join('<i></i>');
       void hint.offsetWidth;
       hint.hidden = false;
       const ox = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--ox')) || 0;
@@ -542,6 +593,7 @@ export class UI {
     if (!sec) return;
     sec.hidden = !L.points.length;
     sec.querySelector('.count')!.textContent = String(L.points.length);
+    this.fileCount();
     if (this.results.innerHTML) this.search(this.input.value);
   }
 
@@ -577,7 +629,8 @@ export class UI {
       if (now === was) return;
       T.counts[id] = now; T.hist.push({ id, d: now - was }); save(); paint();
     };
-    undo.addEventListener('click', () => {
+    undo.addEventListener('click', (e) => {
+      e.preventDefault();
       const h = T.hist.pop();
       if (!h) return;
       if (h.flip) T.done[h.id] = !T.done[h.id];
@@ -607,6 +660,166 @@ export class UI {
     paint();
   }
 
+  private showTab(id: string) {
+    const d = this.root.querySelector<HTMLDetailsElement>(`details.tab[data-tab="${id}"]`), panel = this.root.querySelector<HTMLElement>('.panel');
+    if (!d || !panel) return;
+    const r = d.querySelector('summary')!.getBoundingClientRect(), p = panel.getBoundingClientRect();
+    if (d.open && r.top >= p.top && r.bottom <= p.bottom) { d.open = false; return; }
+    d.open = true;
+    d.scrollIntoView({ block: 'start', behavior: 'smooth' });
+  }
+
+  private initTabs() {
+    const root = this.root;
+    root.querySelectorAll<HTMLDetailsElement>('details.tab').forEach((d) => d.addEventListener('toggle', () => {
+      const o = tabsOpen();
+      if (d.open) o[d.dataset.tab!] = true; else delete o[d.dataset.tab!];
+      saveTabs(o);
+    }));
+    const ql = root.querySelector<HTMLDetailsElement>('details.tab.quests');
+    if (ql) {
+      const fill = () => { if (ql.open) void this.quests().then(() => this.paintLog(), () => {}); };
+      ql.addEventListener('toggle', fill);
+      fill();
+      const box = ql.querySelector<HTMLElement>('.qlog')!;
+      box.addEventListener('click', (e) => {
+        const t = (e.target as HTMLElement).closest<HTMLElement>('button');
+        if (!t || !box.contains(t)) return;
+        if (t.dataset.quest) root.querySelector('.panel')?.classList.remove('tall');
+        this.act({ ...t.dataset });
+      });
+      box.addEventListener('toggle', (e) => {
+        const d = e.target as HTMLDetailsElement;
+        if (!d.matches?.('details.qcat')) return;
+        const o = tabsOpen(), k = `qc:${d.dataset.cat}`;
+        if (d.open) o[k] = true; else delete o[k];
+        saveTabs(o);
+      }, true);
+    }
+    this.offProgress = onProgress(() => this.progressChanged());
+    this.fileCount();
+    root.querySelector('[data-fopen]')?.addEventListener('click', () => { void mf.pick().then((fs) => { if (fs.length) void this.importMarks(fs); }); });
+    root.querySelector('[data-fsave]')?.addEventListener('click', () => {
+      void mf.save().then((r) => { if (r !== 'cancelled') this.fileNote(r === 'saved' ? `Saved to ${mf.linkedName()}` : r === 'blocked' ? 'This browser does not let the map store markers.' : 'Saved to your downloads'); });
+    });
+    root.querySelector('[data-fshare]')?.addEventListener('click', () => { void mf.share(); });
+    const keys = root.querySelector<HTMLElement>('.tbody.keys');
+    if (keys) {
+      void readLayout().then(() => this.paintKeys());
+      this.paintKeys();
+      keys.addEventListener('click', (e) => {
+        const b = (e.target as HTMLElement).closest<HTMLButtonElement>('button');
+        if (!b) return;
+        if (b.classList.contains('kreset')) { this.stopListen(); resetKeys(); this.paintKeys(); return; }
+        if (b.dataset.kb) { if (this.waiting === b) { this.stopListen(); this.paintKeys(); } else this.listen(b); }
+      });
+    }
+    this.titles();
+  }
+
+  private fileCount() {
+    const el = this.root.querySelector('.fcount');
+    if (!el) return;
+    const c = markCount();
+    el.textContent = c.marks ? `${fmt(c.marks)}` : '';
+  }
+
+  private fileNote(t: string) {
+    const el = this.root.querySelector<HTMLElement>('.fres');
+    if (el) el.textContent = t;
+  }
+
+  async importMarks(files: File[]) {
+    const r = await mf.readIn(files);
+    if (r.saved) this.hooks.marksChanged();
+    this.fileCount();
+    const d = this.root.querySelector<HTMLDetailsElement>('details.tab.file');
+    if (d && !d.open) d.open = true;
+    const n = (k: number, w: string) => `${fmt(k)} ${w}${k === 1 ? '' : 's'}`;
+    const parts: string[] = [];
+    if (!r.saved) parts.push(`${n(r.added, 'marker')} could not be stored: this browser's storage is full or blocked.`);
+    else if (r.files) parts.push(`${r.added ? `Added ${n(r.added, 'marker')}` : 'No new markers'} from ${n(r.files, 'file')}${r.same ? `; ${fmt(r.same)} already here` : ''}.`);
+    if (r.cut) parts.push(`${n(r.cut, 'marker')} past the first ${fmt(MAX_FILE)} in a file ${r.cut === 1 ? 'was' : 'were'} left out.`);
+    if (r.bad) parts.push(`${n(r.bad, 'file')} could not be read as a marker file.`);
+    this.fileNote(parts.join(' '));
+  }
+
+  private waiting: HTMLButtonElement | null = null;
+  private unlisten: (() => void) | null = null;
+  get rebinding() { return !!this.waiting; }
+
+  private paintKeys() {
+    this.root.querySelectorAll<HTMLButtonElement>('[data-kb]').forEach((b) => {
+      if (b === this.waiting) return;
+      const [a, k] = b.dataset.kb!.split('|'), v = binds[a as Act][+k];
+      b.textContent = v ? keyName(v) : '';
+      b.classList.toggle('none', !v);
+      b.setAttribute('aria-label', `${ACTS.find(([x]) => x === a)![1]}: ${v ? keyName(v) : 'no key'}`);
+    });
+    const r = this.root.querySelector<HTMLElement>('.kreset');
+    if (r) r.hidden = isDefault();
+    this.titles();
+  }
+
+  private titles() {
+    const fly = this.root.querySelector<HTMLElement>('[data-fly]'), reset = this.root.querySelector<HTMLElement>('.reset');
+    if (fly) fly.title = `Flight mode${first('fly') ? ` · ${first('fly')}` : ''}`;
+    if (reset) reset.title = `Reset view${first('reset') ? ` · ${first('reset')}` : ''}`;
+  }
+
+  private listen(b: HTMLButtonElement) {
+    this.stopListen();
+    this.waiting = b;
+    b.classList.add('wait');
+    b.textContent = 'Press a key';
+    let mod = '';
+    const held = HELD.includes(b.dataset.kb!.split('|')[0] as Act);
+    const done = (v: string | null) => {
+      const [a, k] = b.dataset.kb!.split('|');
+      this.stopListen();
+      if (v !== null) bind(a as Act, +k, v);
+      this.paintKeys();
+    };
+    const down = (e: KeyboardEvent) => {
+      e.preventDefault(); e.stopImmediatePropagation();
+      if (e.repeat) return;
+      if (e.code === 'Escape') { done(null); return; }
+      if (e.code === 'Backspace' || e.code === 'Delete') { done(''); return; }
+      if (isMod(e.code)) { mod = norm(e.code); return; }
+      done(held ? norm(e.code) : chord(e));
+    };
+    const up = (e: KeyboardEvent) => { if (mod && norm(e.code) === mod) done(mod); };
+    const away = (e: PointerEvent) => { if (e.target !== b) done(null); };
+    window.addEventListener('keydown', down, true);
+    window.addEventListener('keyup', up, true);
+    window.addEventListener('pointerdown', away, true);
+    this.unlisten = () => {
+      window.removeEventListener('keydown', down, true);
+      window.removeEventListener('keyup', up, true);
+      window.removeEventListener('pointerdown', away, true);
+    };
+  }
+
+  private stopListen() {
+    this.unlisten?.();
+    this.unlisten = null;
+    const b = this.waiting;
+    this.waiting = null;
+    b?.classList.remove('wait');
+  }
+
+  focusSearch() {
+    this.input.focus();
+    this.input.select();
+  }
+
+  toggleGrid() {
+    const g = this.root.querySelector<HTMLInputElement>('input[data-grid]');
+    if (!g) return;
+    g.checked = !g.checked;
+    this.hooks.toggleGrid(g.checked);
+  }
+
   icon(i: number, px = 18) {
     const { cols, rows }: Icons = this.data.icons;
     return `<span class="ico" style="background-image:url('${this.atlas}');background-size:${cols * px}px ${rows * px}px;background-position:-${(i % cols) * px}px -${Math.floor(i / cols) * px}px"></span>`;
@@ -632,6 +845,7 @@ export class UI {
     this.hooks.toggleLayer(id, on);
     const L = this.layer(id);
     if (L?.people) { L.off = undefined; this.hooks.points(id); this.syncPts(id); }
+    if (on && L?.group === 'Containers' && !this.Q) void this.quests().catch(() => {});
   }
 
   private layer(id: string) { return this.data.layers.find((l) => l.id === id); }
@@ -740,16 +954,17 @@ export class UI {
       void this.quests().then((Q) => {
         const pi = si === undefined ? undefined : Q.q[qi]?.s[si]?.[2][0];
         if (pi !== undefined) this.hooks.place(pi, qi, si);
-        else { this.hooks.unmark(); this.showQuest(qi, si ?? -1); }
+        else { this.hooks.unmark(); this.showQuest(qi, si ?? -1); this.frameRoute(); }
       }, () => {});
     }
     else if (d.place) { const [pi, qi, si] = d.place.split('|').map(Number); this.hooks.place(pi, qi, si); }
+    else if (d.qd) { const Q = this.Q, i = +d.qd; if (Q?.q[i]) setDone(Q, i, !isDone(Q, i)); }
     else if (d.qt) {
       const t = d.qt, who = d.who ?? '';
       void this.quests().then((Q) => {
         const all = Q.q.map((q, i) => [q, i] as const).filter(([q]) => q.t === t);
         const hit = all.find(([q]) => q.g === who) ?? all[0];
-        if (hit) { this.hooks.unmark(); this.showQuest(hit[1]); }
+        if (hit) { this.hooks.unmark(); this.showQuest(hit[1]); this.frameRoute(); }
       }, () => {});
     }
   }
@@ -807,11 +1022,145 @@ export class UI {
     }));
   }
 
-  showQuest(qi: number, si = -1, pi = -1) {
+  dispose() { this.offProgress(); }
+
+  private progressChanged() {
+    const s = this.qShown;
+    if (s && this.cardKey === `q${s[0]}` && !this.card.hidden) this.showQuest(s[0], s[1], s[2], true);
+    this.paintLog();
+  }
+
+  private qTitle(i: number) {
+    const q = this.Q!.q[i];
+    return `${esc(nb(clean(q.t)))}${q.v ? `<span class="qv"> · ${esc(q.v)}</span>` : ''}`;
+  }
+
+  private qRef(i: number) {
+    return `<button class="link qref ${stateOf(this.Q!, i)}" data-quest="${i}"><i class="qs"></i>${this.qTitle(i)}</button>`;
+  }
+
+  private qInline(i: number) {
+    return `<a href="#" class="link il" data-quest="${i}">${this.qTitle(i)}</a>`;
+  }
+
+  private npcLink(n: string) {
+    const j = this.P.findIndex((e) => e.n === n);
+    return j >= 0 ? `<a href="#" class="link il" data-npc="${j}">${esc(n)}</a>` : esc(n);
+  }
+
+  private reqHtml(r: Req): string {
+    if (typeof r === 'number') return this.qRef(r);
+    if (typeof r === 'string') return `<span class="req">${esc(r)}</span>`;
+    const k = r[0];
+    if (k === 't') return `<span class="req">Take ${this.qInline(r[1] as number)}</span>`;
+    if (k === 'w') return `<span class="req">While on ${this.qInline(r[1] as number)}</span>`;
+    if (k === 'f') { const [, t, ...who] = r as string[]; return `<span class="req">${esc(t)}${who.length ? ` · ${who.map((n) => this.npcLink(n)).join(', ')}` : ''}</span>`; }
+    const kids = (r.slice(1) as Req[]).map((x) => this.reqHtml(x)).join('');
+    return k === 'a' ? kids : `<span class="req any"><span class="or">${k === 'o' ? 'One of' : 'None of'}</span>${kids}</span>`;
+  }
+
+  private unlocksOf(qi: number) {
+    const Q = this.Q!;
+    this.unlockIx ??= unlocks(Q);
+    return this.unlockIx[qi].filter((i) => !Q.q[i].o && !HIDE.test(Q.q[i].t));
+  }
+
+  private treeRows(rows: ChainRow[], cur = -1) {
+    const Q = this.Q!;
+    let prev = '';
+    return rows.map(([i, d, br]) => {
+      const q = Q.q[i], s = stateOf(Q, i), g = q.g && (br || q.g !== prev) ? q.g : '';
+      prev = q.g;
+      return `<li class="qr ${s}${br ? ' br' : ''}${d ? ' sub' : ''}${i === cur ? ' on' : ''}" style="--d:${d}" data-qi="${i}"><button class="tick" data-qd="${i}" aria-pressed="${s === 'done'}" aria-label="${esc(clean(q.t))} done"></button><button class="qn" data-quest="${i}">${this.qTitle(i)}</button>${g ? `<span class="qg">${esc(g)}</span>` : ''}</li>`;
+    }).join('');
+  }
+
+  private chainHtml(h: number, cur: number) {
+    const Q = this.Q!, [title, rows] = Q.c[h];
+    const n = rows.filter(([i]) => isDone(Q, i)).length;
+    return `<div class="qchain"><div class="qhead"><span>${esc(clean(title))}</span><span class="count">${fmt(n)} / ${fmt(rows.length)}</span></div><ol class="qtree">${this.treeRows(rows, cur)}</ol></div>`;
+  }
+
+  private paintLog() {
+    const Q = this.Q, box = this.root.querySelector<HTMLElement>('.qlog');
+    if (!Q || !box) return;
+    if (!box.firstElementChild) {
+      const shown = (i: number) => !Q.q[i].o && !HIDE.test(Q.q[i].t);
+      const inChain = new Set(Q.c.flatMap(([, rows]) => rows.map((r) => r[0])));
+      const cats = new Map<string, { chains: number[]; singles: number[] }>();
+      const get = (c: string) => { let e = cats.get(c); if (!e) cats.set(c, e = { chains: [], singles: [] }); return e; };
+      Q.c.forEach(([, , c], h) => get(c).chains.push(h));
+      Q.q.forEach((q, i) => { if (!inChain.has(i) && shown(i)) get(q.c).singles.push(i); });
+      const rank = (c: string) => { const k = CAT_ORDER.indexOf(c); return k < 0 ? 99 : k; };
+      const open = tabsOpen();
+      box.innerHTML = [...cats].sort((a, b) => rank(a[0]) - rank(b[0]) || a[0].localeCompare(b[0])).map(([c, e]) => {
+        const singles = e.singles.sort((a, b) => clean(Q.q[a].t).localeCompare(clean(Q.q[b].t))).map((i): ChainRow => [i, 0]);
+        const chains = e.chains.map((h) => `<div class="qchain"><div class="qhead"><span>${esc(clean(Q.c[h][0]))}</span></div><ol class="qtree">${this.treeRows(Q.c[h][1])}</ol></div>`).join('');
+        const rest = singles.length ? `<div class="qchain">${chains ? '<div class="qhead"><span>Standalone</span></div>' : ''}<ol class="qtree">${this.treeRows(singles)}</ol></div>` : '';
+        return `<details class="qcat" data-cat="${esc(c)}"${open[`qc:${c}`] ? ' open' : ''}><summary><span>${esc(plural(c))}</span><span class="count"></span>${CHEV}</summary>${chains}${rest}</details>`;
+      }).join('');
+    }
+    let all = 0, fin = 0;
+    box.querySelectorAll<HTMLElement>('details.qcat').forEach((cat) => {
+      let n = 0, d = 0;
+      cat.querySelectorAll<HTMLElement>('li.qr').forEach((li) => {
+        const i = +li.dataset.qi!, s = stateOf(Q, i);
+        li.className = li.className.replace(/\b(done|open|locked|closed|off)\b/, s);
+        li.querySelector('.tick')?.setAttribute('aria-pressed', String(s === 'done'));
+        n++; if (s === 'done') d++;
+      });
+      cat.querySelector('summary .count')!.textContent = `${fmt(d)} / ${fmt(n)}`;
+      all += n; fin += d;
+    });
+    const c = this.root.querySelector('.qcount');
+    if (c) c.textContent = `${fmt(fin)} / ${fmt(all)}`;
+  }
+
+  private setRoute(pins: { x: number; y: number; z: number | null; nos: number[]; on: boolean; d: string }[]) {
+    const el = this.routeEl;
+    if (!el) return;
+    if (!pins.length && !this.routePins.length) return;
+    el.innerHTML = pins.map((p) => `<button class="rp${p.on ? ' on' : ''}" data-place="${p.d}" tabindex="-1" style="visibility:hidden">${spans(p.nos)}</button>`).join('');
+    this.routePins = pins.map((p, k) => ({ x: p.x, y: p.y, z: p.z, nos: p.nos, on: p.on, el: el.children[k] as HTMLElement }));
+    this.hooks.redraw();
+  }
+
+  private frameRoute() {
+    if (this.routePins.length) this.hooks.frame(this.routePins.map((p) => ({ x: p.x, y: p.y, z: p.z ?? undefined })));
+  }
+
+  placeRoute(toScreen: (x: number, y: number, z?: number) => [number, number]) {
+    const W = window.innerWidth, H = window.innerHeight;
+    const shown: { x: number; y: number; w: number; el: HTMLElement; nos: number[]; on: boolean }[] = [];
+    for (const p of this.routePins) {
+      const [sx, sy] = toScreen(p.x, p.y, p.z ?? undefined);
+      const ok = Number.isFinite(sx) && Number.isFinite(sy) && sx > -30 && sy > -30 && sx < W + 30 && sy < H + 30;
+      const w = 10 + 6.5 * spans(p.nos).length;
+      const c = ok ? shown.find((o) => Math.abs(o.y - sy) < 20 && Math.abs(o.x - sx) < (o.w + w) / 2 + 2) : undefined;
+      if (!ok || c) {
+        if (p.el.style.visibility !== 'hidden') p.el.style.visibility = 'hidden';
+        if (c) { c.nos = [...new Set([...c.nos, ...p.nos])].sort((a, b) => a - b); c.on ||= p.on; c.w = 10 + 6.5 * spans(c.nos).length; }
+        continue;
+      }
+      shown.push({ x: sx, y: sy, w, el: p.el, nos: p.nos, on: p.on });
+    }
+    for (const c of shown) {
+      const t = spans(c.nos);
+      if (c.el.textContent !== t) c.el.textContent = t;
+      if (c.el.classList.contains('on') !== c.on) c.el.classList.toggle('on', c.on);
+      if (c.el.style.visibility) c.el.style.visibility = '';
+      c.el.style.transform = `translate(${Math.round(c.x)}px, ${Math.round(c.y)}px) translate(-50%, -50%)`;
+    }
+  }
+
+  showQuest(qi: number, si = -1, pi = -1, stay = false) {
     const Q = this.Q, q: Quest | undefined = Q?.q[qi];
     if (!Q || !q) return;
+    this.qShown = [qi, si, pi];
     const worlds = new Set([...q.gp, ...(q.ep ?? []), ...q.s.flatMap((x) => x[2])].map((p) => Q.p[p][0])), multi = worlds.size > 1;
     const lines: string[] = [];
+    const st = stateOf(Q, qi);
+    lines.push(`<dt>Status</dt><dd class="qstat"><button class="tick" data-qd="${qi}" aria-pressed="${st === 'done'}" aria-label="Done"></button><span>${STATE[st]}</span></dd>`);
     if (q.k === 'j') {
       if (q.gp.length || q.g) lines.push(`<dt>Starts</dt><dd class="pls">${q.gp.length ? this.places(q.gp, qi, -1, si, pi, multi) : esc(q.g)}</dd>`);
     } else {
@@ -823,6 +1172,10 @@ export class UI {
       if (q.gp.length) lines.push(`<dt>${named ? 'Giver' : 'Offered at'}</dt><dd class="pls">${this.places(q.gp, qi, -1, si, pi, multi)}</dd>`);
     }
     if (q.ep?.length) lines.push(`<dt>Ends</dt><dd class="pls">${this.places(q.ep, qi, -2, si, pi, multi)}</dd>`);
+    const need = needs(q.r), shut = closers(q.r), next = this.unlocksOf(qi);
+    if (need.length) lines.push(`<dt>Needs</dt><dd class="reqs">${need.map((r) => this.reqHtml(r)).join('')}</dd>`);
+    if (shut.length) lines.push(`<dt>Closed by</dt><dd class="reqs">${shut.map((r) => this.reqHtml(r)).join('')}</dd>`);
+    if (next.length) lines.push(`<dt>Unlocks</dt><dd class="reqs">${next.map((i) => this.qRef(i)).join('')}</dd>`);
     if (q.rw?.length) lines.push(`<dt>Rewards</dt><dd>${q.rw.map(esc).join(', ')}</dd>`);
     const runs: { s: QStep; ks: number[] }[] = [];
     q.s.forEach((x, k) => {
@@ -830,17 +1183,38 @@ export class UI {
       if (m && m.s[0] === x[0] && m.s[1] === x[1] && m.s[3] === x[3] && m.s[4] === x[4] && m.s[2].join() === x[2].join()) m.ks.push(k);
       else runs.push({ s: x, ks: [k] });
     });
+    const here = this.data.world ?? 'hagga', pins = new Map<number, { nos: number[]; on: boolean; k: number }>();
+    let no = 0;
     const steps = runs.map(({ s: x, ks }, m) => {
       const [d, title, ps, w, note] = x;
       const head = !ps.length && !w && (runs[m + 1]?.s[0] ?? -1) > d;
-      const on = ks.includes(si), k = on ? si : ks[0];
+      const on = ks.includes(si), k = on ? si : ks[0], n = head ? 0 : ++no;
+      for (const p of ps) {
+        const r = Q.p[p];
+        if (r[0] !== here || (here === 'dd' && r[6] !== null && r[6] !== this.data.layout)) continue;
+        const e = pins.get(p) ?? { nos: [], on: false, k };
+        if (n && !e.nos.includes(n)) e.nos.push(n);
+        if (on) { e.on = true; e.k = k; }
+        pins.set(p, e);
+      }
       const where = ps.length ? `<span class="pl">${ps.length > 1 ? '<span class="or">One of</span>' : ''}${this.places(ps, qi, k, si, pi, multi)}</span>`
         : w === 'n' ? `<span class="wh">Somewhere in ${esc(note.split(', ').map((y) => WORLD_NAME[y] ?? y).join(' or '))}</span>` : WHERE[w] ? `<span class="wh">${WHERE[w]}</span>` : '';
-      return `<li class="${head ? 'h' : ''}${on ? ' on' : ''}" style="--d:${d}"><span class="t">${this.stepTitle(title, sideOf(q))}</span>${ks.length > 1 ? `<span class="n">× ${ks.length}</span>` : ''}${where}</li>`;
+      return `<li class="${head ? 'h' : ''}${on ? ' on' : ''}" style="--d:${d}">${n ? `<span class="no">${n}</span>` : ''}<span class="t">${this.stepTitle(title, sideOf(q))}</span>${ks.length > 1 ? `<span class="n">× ${ks.length}</span>` : ''}${where}</li>`;
     }).join('');
     const lead = q.d ? `<div class="lead"><p>${esc(q.d)}</p></div>` : '';
-    this.open(this.icon(q.k === 'j' ? 72 : 18, 22), clean(q.t), [words(q.c), q.v === sideOf(q) && !q.c.includes(q.v) ? q.v : '', q.g].filter(Boolean).join(' · '), lines, lead, steps ? `<ol class="steps">${steps}</ol>` : '', `q${qi}`);
-    if (si >= 0) this.card.querySelector('.steps li.on')?.scrollIntoView({ block: 'nearest' });
+    const chain = q.h !== undefined && Q.c[q.h] ? this.chainHtml(q.h, qi) : '';
+    this.open(this.icon(q.k === 'j' ? 72 : 18, 22), clean(q.t), [words(q.c), q.v === sideOf(q) && !q.c.includes(q.v) ? q.v : '', q.g].filter(Boolean).join(' · '), lines, lead, `${steps ? `<ol class="steps">${steps}</ol>` : ''}${chain}`, `q${qi}`);
+    const near: { x: number; y: number; z: number | null; nos: number[]; on: boolean; d: string }[] = [];
+    for (const [p, e] of pins) {
+      if (!e.nos.length) continue;
+      const [, x, y, z] = Q.p[p], d = `${p}|${qi}|${e.k}`;
+      const m = near.find((o) => Math.hypot(o.x - x, o.y - y) < 25);
+      if (!m) { near.push({ x, y, z, nos: [...e.nos], on: e.on, d }); continue; }
+      for (const n of e.nos) if (!m.nos.includes(n)) m.nos.push(n);
+      if (e.on && !m.on) { m.on = true; m.d = d; }
+    }
+    this.setRoute(near.map((o) => ({ x: o.x, y: o.y, z: o.z, nos: o.nos.sort((a, b) => a - b), on: o.on, d: o.d })));
+    if (si >= 0 && !stay) this.card.querySelector('.steps li.on')?.scrollIntoView({ block: 'nearest' });
   }
 
   private search(raw: string) {
@@ -901,7 +1275,7 @@ export class UI {
       if (id.startsWith('haz:') && !this.data.hazards) continue;
       add(best([name], KEYWORDS[id] ?? ''), 7, `data-zone="${id}"`, swatch(id), name, id.startsWith('haz:') ? 'Hazard' : 'Zone');
     }
-    for (const L of this.data.layers) if (L.points.length && !L.hidden) add(best([L.name]), 6, `data-layer="${L.id}"`, this.icon(L.icon), L.name, fmt(L.points.length));
+    for (const L of this.data.layers) if (L.points.length && !L.hidden) add(best([L.name, ...(ALIAS[L.id] ?? [])]), 6, `data-layer="${L.id}"`, this.icon(L.icon), L.name, fmt(L.points.length));
     for (const L of this.data.layers) {
       if (L.group !== 'Locations' && L.group !== 'Overland') continue;
       L.points.forEach((p, i) => {
@@ -973,6 +1347,7 @@ export class UI {
     if (L.id === 'mine') return [p.name ?? 'Marker', 'My marker'];
     if (L.people) return [p.name ?? this.roleOf(L, p), [this.roleOf(L, p), p.region ?? this.ref(p.x, p.y)].filter((v, k, a) => v && a.indexOf(v) === k).join(' · ')];
     const type = SINGULAR[L.id] ?? L.name;
+    if (L.group === 'Containers') return [p.name ?? type, [p.sub, p.region ?? this.ref(p.x, p.y)].filter(Boolean).join(' · ')];
     return p.name ? [p.name, [type, p.region].filter(Boolean).join(' · ')] : [type, this.ref(p.x, p.y)];
   }
 
@@ -1031,7 +1406,26 @@ export class UI {
     }
     const lead = p.desc || p.img ? `<div class="lead">${p.img ? `<img src="${esc(p.img)}" alt="">` : ''}${p.desc ? `<p>${esc(p.desc)}</p>` : ''}</div>` : '';
     const i = L.id === 'mine' ? L.points.indexOf(p) : -2;
+    const box = L.group === 'Containers';
+    if (box && this.Q) lines.push(...this.usedBy(p));
     this.open(this.icon(p.icon ?? L.icon, 22), title, meta, lines, lead, i >= 0 ? this.actions(i, p.name ?? '') : '');
+    if (box && !this.Q) {
+      const k = this.opened;
+      void this.quests().then(() => { const more = this.usedBy(p); if (k === this.opened && more.length) this.card.querySelector('dl')?.insertAdjacentHTML('beforeend', more.join('')); }, () => {});
+    }
+  }
+
+  private usedBy(p: Point): string[] {
+    const Q = this.Q!, w = this.data.world ?? 'hagga', here = new Set<number>();
+    Q.p.forEach((r, i) => { if (r[0] === w && r[3] !== null && Math.hypot(r[1] - p.x, r[2] - p.y, r[3] - (p.z ?? r[3])) <= 3) here.add(i); });
+    if (!here.size) return [];
+    const out: string[] = [];
+    Q.q.forEach((q, qi) => {
+      if (q.o || HIDE.test(q.t)) return;
+      const si = q.s.findIndex((s) => s[2].some((j) => here.has(j)));
+      if (si >= 0) out.push(`<button class="link qref ${stateOf(Q, qi)}" data-quest="${qi}|${si}"><i class="qs"></i>${this.qTitle(qi)}</button>`);
+    });
+    return out.length ? [`<dt>Quest</dt><dd>${out.join('')}</dd>`] : [];
   }
 
   private showZone(id: string) {
@@ -1076,13 +1470,15 @@ export class UI {
 
   private open(icon: string, title: string, meta: string, lines: string[], lead = '', tail = '', key = '') {
     const was = this.card.querySelector<HTMLElement>('.body'), keep = key && key === this.cardKey && !this.card.hidden && was ? was.scrollTop : 0;
+    this.setRoute([]);
     this.card.innerHTML = `<button class="x" aria-label="Close">${XMARK}</button><div class="body"><h3>${icon}<span>${esc(nb(title))}</span></h3><div class="meta">${esc(nb(meta))}</div>${lead}<dl>${lines.join('')}</dl>${tail}</div>`;
     this.cardKey = key;
+    this.opened++;
     this.card.hidden = false;
     if (keep) this.card.querySelector<HTMLElement>('.body')!.scrollTop = keep;
   }
 
-  hide() { this.card.hidden = true; this.cardKey = ''; }
+  hide() { this.card.hidden = true; this.cardKey = ''; this.qShown = null; this.setRoute([]); }
 
   cursor(x: number, y: number, h: number | null) {
     if (!(x >= 0 && y >= 0 && x <= MAP_M && y <= MAP_M)) { this.readout.textContent = ''; return; }

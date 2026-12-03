@@ -176,9 +176,14 @@ export class Map2D {
     this.clamp();
   }
 
-  flyTo(x: number, y: number, ppm = this.ppm, done?: () => void, top = 0) {
+  flyTo(x: number, y: number, ppm = this.ppm, done?: () => void, top = 0, right = 0) {
     const [ux, uy] = this.center(), to = Math.min(Math.max(ppm, this.minPpm()), MAX_PPM);
-    this.anim = { t0: performance.now(), path: zoomPath([ux, uy, this.h / this.ppm], [x, y - top / (2 * to), this.h / to]), done };
+    this.anim = { t0: performance.now(), path: zoomPath([ux, uy, this.h / this.ppm], [x + right / (2 * to), y - top / (2 * to), this.h / to]), done };
+  }
+
+  home(done?: () => void) {
+    const ppm = (Math.min(this.w - this.inset, this.h - this.insetBottom - this.insetTop) / MAP_M) * 0.94;
+    this.flyTo(MAP_M / 2, MAP_M / 2 - this.insetTop / 2 / ppm, ppm, done);
   }
 
   step(now: number): boolean {

@@ -1,4 +1,4 @@
-import { program, loadImage } from './gl';
+import { program, loadImage, PEEK_GLSL } from './gl';
 import { binary, json } from './data';
 import { MAP_M, GRID_GLSL, setGrid, type GridShape } from './coords';
 
@@ -67,8 +67,10 @@ flat in float v_r;
 out vec4 o;
 ${LIGHT}
 ${GRID_GLSL}
+${PEEK_GLSL}
 void main() {
   if (u_clip.z > u_clip.x && (v_map.x < u_clip.x || v_map.y < u_clip.y || v_map.x > u_clip.z || v_map.y > u_clip.w)) discard;
+  if (peeked(v_w)) discard;
   if (u_cutr.w > 1.5) {
     vec2 q = v_map.xy - u_cutr.xy;
     if (u_mat != 0 && q.x >= 0.0 && q.y >= 0.0 && q.x <= u_cutm.z && q.y <= u_cutm.w) discard;
@@ -165,6 +167,9 @@ class Pack {
   private mesh: Uint16Array;
   private stage: Float32Array;
   private pick: Int32Array;
+  private counts: Int32Array;
+  private starts: Int32Array;
+  private nl: Uint8Array;
   private bufs: Bufs[];
   private owned: boolean;
   private ibuf: WebGLBuffer;
@@ -202,12 +207,14 @@ class Pack {
     const cnt = new Int32Array(nc * nc + 1);
     for (let j = 0; j < n; j++) cnt[cell[j] + 1]++;
     for (let j = 0; j < nc * nc; j++) cnt[j + 1] += cnt[j];
-    const pos = cnt.slice(0, nc * nc);
+    const pos = cnt.slice(0, nc * nc), order = new Int32Array(n);
+    for (let j = 0; j < n; j++) order[pos[cell[j]]++] = j;
+    for (let j = 0; j < nc * nc; j++) if (cnt[j + 1] - cnt[j] > 1) order.subarray(cnt[j], cnt[j + 1]).sort((a, b) => sph[b * 4 + 3] - sph[a * 4 + 3]);
     this.rows = new Float32Array(n * 12);
     this.sph = new Float32Array(n * 4);
     this.mesh = new Uint16Array(n);
-    for (let j = 0; j < n; j++) {
-      const d = pos[cell[j]]++;
+    for (let d = 0; d < n; d++) {
+      const j = order[d];
       for (let q = 0; q < 12; q++) this.rows[d * 12 + q] = rows[j * 12 + q];
       for (let q = 0; q < 4; q++) this.sph[d * 4 + q] = sph[j * 4 + q];
       this.mesh[d] = mesh[j];
@@ -224,6 +231,9 @@ class Pack {
     }
     this.stage = new Float32Array(n * 12);
     this.pick = new Int32Array(n);
+    this.counts = new Int32Array(meta.meshes.length * 3);
+    this.starts = new Int32Array(meta.meshes.length * 3);
+    this.nl = Uint8Array.from(meta.meshes, (m) => m.lods.length);
     this.vao = gl.createVertexArray()!;
     gl.bindVertexArray(this.vao);
     this.owned = !shared;
@@ -239,45 +249,50 @@ class Pack {
   }
 
   draw(loc: Loc, u: Uni, planes: number[][], eye: number[], focal: number, minPx: number): number {
-    const gl = this.gl, M = this.meta, rows = this.rows, sph = this.sph, stage = this.stage, pick = this.pick;
-    const nm = M.meshes.length, counts = new Int32Array(nm * 3);
+    const gl = this.gl, M = this.meta, rows = this.rows, sph = this.sph, stage = this.stage, pick = this.pick, mesh = this.mesh, nls = this.nl;
+    const nm = M.meshes.length, counts = this.counts, cs = M.cell, ex = eye[0], eh = eye[1], ey = eye[2];
+    const [p0, p1, p2, p3, p4, p5] = planes;
+    const a0 = p0[0], a1 = p0[1], a2 = p0[2], a3 = p0[3], b0 = p1[0], b1 = p1[1], b2 = p1[2], b3 = p1[3], c0 = p2[0], c1 = p2[1], c2 = p2[2], c3 = p2[3];
+    const d0 = p3[0], d1 = p3[1], d2 = p3[2], d3 = p3[3], e0 = p4[0], e1 = p4[1], e2 = p4[2], e3 = p4[3], f0 = p5[0], f1 = p5[1], f2 = p5[2], f3 = p5[3];
+    counts.fill(0);
     let vis = 0;
     for (const c of this.cells) {
-      const cxm = c[0] + M.cell / 2, cym = c[1] + M.cell / 2, czm = (c[2] + c[3]) / 2;
-      const rad = Math.hypot(M.cell / 2, M.cell / 2, (c[3] - c[2]) / 2) + c[4];
-      let inside = true;
-      for (const p of planes) if (p[0] * cxm + p[1] * czm + p[2] * cym + p[3] < -rad) { inside = false; break; }
-      if (!inside) continue;
-      const dc = Math.max(1, Math.hypot(cxm - eye[0], czm - eye[1], cym - eye[2]) - rad);
-      if ((c[4] * focal) / dc < minPx) continue;
+      const gx = Math.max(c[0] - ex, 0, ex - c[0] - cs), gz = Math.max(c[2] - eh, 0, eh - c[3]), gy = Math.max(c[1] - ey, 0, ey - c[1] - cs);
+      const da = Math.sqrt(gx * gx + gy * gy + gz * gz), rm = c[4];
+      if ((rm * focal) / Math.max(1, da - rm) < minPx) continue;
+      const cx = c[0] + cs / 2, cy = c[1] + cs / 2, cz = (c[2] + c[3]) / 2, hz = (c[3] - c[2]) / 2;
+      const rad = Math.sqrt(cs * cs / 2 + hz * hz) + rm;
+      const q0 = a0 * cx + a1 * cz + a2 * cy + a3, q1 = b0 * cx + b1 * cz + b2 * cy + b3, q2 = c0 * cx + c1 * cz + c2 * cy + c3;
+      const q3 = d0 * cx + d1 * cz + d2 * cy + d3, q4 = e0 * cx + e1 * cz + e2 * cy + e3, q5 = f0 * cx + f1 * cz + f2 * cy + f3;
+      if (q0 < -rad || q1 < -rad || q2 < -rad || q3 < -rad || q4 < -rad || q5 < -rad) continue;
+      const all = q0 >= rad && q1 >= rad && q2 >= rad && q3 >= rad && q4 >= rad && q5 >= rad;
       for (let k = c[5], e = c[5] + c[6]; k < e; k++) {
-        const b = k * 4, x = sph[b], y = sph[b + 2], z = sph[b + 1], r = sph[b + 3];
-        let ok = true;
-        for (const p of planes) if (p[0] * x + p[1] * y + p[2] * z + p[3] < -r) { ok = false; break; }
-        if (!ok) continue;
-        const d = Math.max(1, Math.hypot(x - eye[0], y - eye[1], z - eye[2]) - r), s = (r * focal) / d;
+        const b = k * 4, r = sph[b + 3];
+        if ((r * focal) / Math.max(1, da - r) < minPx) break;
+        const x = sph[b], y = sph[b + 2], z = sph[b + 1];
+        if (!all && (a0 * x + a1 * y + a2 * z + a3 < -r || b0 * x + b1 * y + b2 * z + b3 < -r || c0 * x + c1 * y + c2 * z + c3 < -r ||
+          d0 * x + d1 * y + d2 * z + d3 < -r || e0 * x + e1 * y + e2 * z + e3 < -r || f0 * x + f1 * y + f2 * z + f3 < -r)) continue;
+        const dx = x - ex, dy = y - eh, dz = z - ey, s = (r * focal) / Math.max(1, Math.sqrt(dx * dx + dy * dy + dz * dz) - r);
         if (s < minPx) continue;
-        const m = this.mesh[k], nl = M.meshes[m].lods.length;
-        const lod = Math.min(nl - 1, s > 160 ? 0 : s > 40 ? 1 : 2);
+        const m = mesh[k], lod = Math.min(nls[m] - 1, s > 160 ? 0 : s > 40 ? 1 : 2);
         pick[vis++] = k * 4 + lod;
         counts[m * 3 + lod]++;
       }
     }
     if (!vis) return 0;
-    const starts = new Int32Array(nm * 3);
+    const starts = this.starts, fill = counts;
     let acc = 0;
-    for (let i = 0; i < nm * 3; i++) { starts[i] = acc; acc += counts[i]; }
-    const fill = starts.slice();
+    for (let i = 0; i < nm * 3; i++) { const n = counts[i]; starts[i] = acc; fill[i] = acc; acc += n; }
     for (let j = 0; j < vis; j++) {
-      const k = pick[j] >> 2, lod = pick[j] & 3, slot = fill[this.mesh[k] * 3 + lod]++;
-      stage.set(rows.subarray(k * 12, k * 12 + 12), slot * 12);
+      const k = pick[j] >> 2, o = fill[mesh[k] * 3 + (pick[j] & 3)]++ * 12, a = k * 12;
+      for (let q = 0; q < 12; q++) stage[o + q] = rows[a + q];
     }
     gl.bindVertexArray(this.vao);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.ibuf);
     gl.bufferSubData(gl.ARRAY_BUFFER, 0, stage, 0, acc * 12);
     let tris = 0, bound = -1;
     for (let i = 0; i < nm * 3; i++) {
-      const cnt = counts[i];
+      const cnt = fill[i] - starts[i];
       if (!cnt) continue;
       const mesh = M.meshes[(i / 3) | 0], L = mesh.lods[i % 3], B = this.bufs[mesh.b ?? 0];
       if ((mesh.b ?? 0) !== bound) { gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, B.ibo); bound = mesh.b ?? 0; }
@@ -338,6 +353,7 @@ export class Geo {
   flat = 0;
   grid: GridShape | null = null;
   cut: { tex: WebGLTexture | null; r: number[]; caps: Caps | null; hold?: number[] } | null = null;
+  peek = [0, 0, 0, 0];
   fog = 0;
   soft = 0;
   big = 0;
@@ -345,7 +361,7 @@ export class Geo {
   constructor(private gl: WebGL2RenderingContext) {
     this.prog = program(gl, VS, FS);
     for (const a of ['a_pos', 'a_r0', 'a_r1', 'a_r2']) this.loc[a] = gl.getAttribLocation(this.prog, a);
-    for (const n of ['u_min', 'u_scale', 'u_vp', 'u_mat', 'u_red', 'u_rad', 'u_eye', 'u_span', 'u_fog', 'u_clip', 'u_mr', 'u_cut', 'u_cutr', 'u_cutm', 'u_flat', 'u_rock']) this.u[n] = gl.getUniformLocation(this.prog, n);
+    for (const n of ['u_min', 'u_scale', 'u_vp', 'u_mat', 'u_red', 'u_rad', 'u_eye', 'u_span', 'u_fog', 'u_clip', 'u_mr', 'u_cut', 'u_cutr', 'u_cutm', 'u_flat', 'u_rock', 'u_peek']) this.u[n] = gl.getUniformLocation(this.prog, n);
   }
 
   async load(url: string, onReady: () => void, opts: { layout?: number; masks?: boolean; clip?: number[]; polar?: boolean } = {}) {
@@ -525,6 +541,7 @@ export class Geo {
     gl.uniform4fv(this.u.u_clip, this.clip);
     gl.uniform1f(this.u.u_flat, this.flat);
     gl.uniform3fv(this.u.u_rock, this.rock);
+    gl.uniform4fv(this.u.u_peek, this.peek);
     setGrid(gl, this.prog, this.grid, span);
     const c = this.cut;
     gl.activeTexture(gl.TEXTURE8); gl.bindTexture(gl.TEXTURE_2D, c?.tex ?? null);

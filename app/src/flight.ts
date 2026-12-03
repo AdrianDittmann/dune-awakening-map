@@ -1,9 +1,10 @@
 import type { View3D } from './view3d';
 import { MAP_M, type Terrain } from './coords';
+import { held, codes, norm, HELD } from './keys';
 
 const LOCK = ['KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyC', 'KeyF', 'KeyR', 'KeyT', 'KeyN', 'KeyQ', 'KeyE', 'Space'];
 const SENS = (2 * Math.PI) / 8000;
-const PITCH = [-1.5, Math.PI / 2];
+const PITCH = [-Math.PI / 2, Math.PI / 2];
 
 interface KeyboardLock { lock?: (codes?: string[]) => Promise<void>; unlock?: () => void }
 type Lockable = HTMLCanvasElement & { requestPointerLock(o?: { unadjustedMovement?: boolean }): Promise<void> | void };
@@ -34,22 +35,29 @@ export class Flight {
     this.t = 0;
     this.keys.clear();
     (document.activeElement as HTMLElement | null)?.blur?.();
-    const kb = this.kb(), mac = /Mac|iPhone|iPad/.test(navigator.platform);
-    if (kb?.lock && !mac && document.fullscreenEnabled && !document.fullscreenElement) {
-      document.documentElement.requestFullscreen({ navigationUI: 'hide' }).then(() => {
-        if (!this.on) { document.exitFullscreen().catch(() => {}); return; }
-        this.full = true;
-        return kb.lock!(LOCK);
-      }).catch(() => {});
-    }
     window.addEventListener('beforeunload', this.guard);
-    const c = this.canvas as Lockable;
-    const plain = () => { try { const q = c.requestPointerLock(); if (q) q.catch(() => {}); } catch { /* no pointer lock */ } };
-    try {
-      const p = c.requestPointerLock({ unadjustedMovement: true });
-      if (p) p.catch(plain);
-    } catch { plain(); }
     this.changed(true);
+    this.lock(() => this.fill());
+  }
+
+  relock() { if (this.on && !this.locked) this.lock(); }
+
+  private lock(then?: () => void) {
+    const c = this.canvas as Lockable, after = () => { if (this.on) then?.(); };
+    const plain = (): Promise<void> => { try { return Promise.resolve(c.requestPointerLock()).catch(() => {}); } catch { return Promise.resolve(); } };
+    let p: Promise<void> | void;
+    try { p = c.requestPointerLock({ unadjustedMovement: true }); } catch { void plain().then(after); return; }
+    if (p) p.catch(plain).then(after); else after();
+  }
+
+  private fill() {
+    const kb = this.kb(), mac = /Mac|iPhone|iPad/.test(navigator.platform);
+    if (!kb?.lock || mac || !document.fullscreenEnabled || document.fullscreenElement) return;
+    document.documentElement.requestFullscreen({ navigationUI: 'hide' }).then(() => {
+      if (!this.on) { document.exitFullscreen().catch(() => {}); return; }
+      this.full = true;
+      return kb.lock!([...new Set([...LOCK, ...codes(HELD)])]);
+    }).catch(() => {});
   }
 
   exit() {
@@ -67,6 +75,7 @@ export class Flight {
   }
 
   lockChanged(locked: boolean) {
+    if (locked && !this.on) { document.exitPointerLock(); return; }
     const was = this.locked;
     this.locked = locked;
     if (was && !locked) this.exit();
@@ -77,7 +86,7 @@ export class Flight {
   key(e: KeyboardEvent, down: boolean): boolean {
     if (!this.on) return false;
     if (e.code === 'Escape') { if (down) this.exit(); return true; }
-    if (down) this.keys.add(e.code); else this.keys.delete(e.code);
+    if (down) this.keys.add(norm(e.code)); else this.keys.delete(norm(e.code));
     if (!e.metaKey && !e.altKey) e.preventDefault();
     return true;
   }
@@ -95,13 +104,15 @@ export class Flight {
     if (!this.on) return false;
     const dt = this.t ? Math.min((now - this.t) / 1000, 0.05) : 0;
     this.t = now;
-    const v = this.v3, e = v.eyeAt!, k = this.keys, has = (...c: string[]) => c.some((x) => k.has(x));
+    const v = this.v3, e = v.eyeAt!, k = this.keys;
+    const turn = +held('rotl', k) - +held('rotr', k);
+    if (turn) { v.yaw += turn * 1.6 * dt; this.looked = true; }
     const cy = Math.cos(v.yaw), sy = Math.sin(v.yaw), cp = Math.cos(v.pitch), sp = Math.sin(v.pitch);
-    const f = +has('KeyW', 'ArrowUp') - +has('KeyS', 'ArrowDown'), r = +has('KeyD', 'ArrowRight') - +has('KeyA', 'ArrowLeft');
-    const u = +has('Space') - +has('ControlLeft', 'ControlRight', 'KeyC');
+    const f = +held('fwd', k) - +held('back', k), r = +held('right', k) - +held('left', k);
+    const u = +held('up', k) - +held('down', k);
     const dir = [-cp * sy * f + cy * r, -sp * f + u, -cp * cy * f - sy * r], n = Math.hypot(dir[0], dir[1], dir[2]);
     const g = this.ground(e[0], e[2]), agl = Math.max(e[1] - g, 0);
-    const speed = Math.min(agl * 0.9 + 12, 2500) * (has('ShiftLeft', 'ShiftRight') ? 4 : 1), a = 1 - Math.exp(-dt / 0.12);
+    const speed = Math.min(agl * 0.9 + 12, 2500) * (held('fast', k) ? 4 : 1), a = 1 - Math.exp(-dt / 0.12);
     for (let i = 0; i < 3; i++) this.vel[i] += ((n ? (dir[i] / n) * speed : 0) - this.vel[i]) * a;
     const moving = Math.hypot(this.vel[0], this.vel[1], this.vel[2]) > 0.05;
     if (moving) {

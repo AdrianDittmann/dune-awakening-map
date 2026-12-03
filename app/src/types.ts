@@ -66,8 +66,10 @@ export interface CNpc { n: string; r: string; w: string; x: number; y: number; z
 export interface Person { n: string; r: string; k: string; w: string; x: number; y: number; z: number; i: number; at?: string; h?: string; v?: string; f?: string; qs?: string[]; st?: number }
 export type QPlace = [string, number, number, number | null, string, number, number | null, string, string];
 export type QStep = [number, string, number[], string, string];
-export interface Quest { id: string; t: string; k: string; c: string; d: string; g: string; gp: number[]; s: QStep[]; ep?: number[]; rw?: string[]; ri?: string[]; v?: string }
-export interface Quests { p: QPlace[]; q: Quest[] }
+export type Req = number | string | ['t' | 'w', number] | ['f', string, ...string[]] | ['a' | 'o' | 'n', ...Req[]];
+export interface Quest { id: string; t: string; k: string; c: string; d: string; g: string; gp: number[]; s: QStep[]; ep?: number[]; rw?: string[]; ri?: string[]; v?: string; r?: Req; o?: 1; nx?: number; h?: number }
+export type ChainRow = [number, number] | [number, number, 1];
+export interface Quests { p: QPlace[]; q: Quest[]; c: [string, ChainRow[], string][] }
 export interface CItem { id: string; n: string; c: string; s?: number[] }
 export interface Catalog { icon: number; npcs: CNpc[]; items: CItem[] }
 
@@ -103,7 +105,7 @@ export interface MapData {
   liveNote?: string;
   seen?: [number, number, string][];
   size_m: number;
-  tiles: { levels: number; tile: number; ext: string; bundle?: string; cut?: string; drape?: string[]; drapeBundle?: string };
+  tiles: { levels: number; tile: number; ext: string; bundle?: string; cut?: string; drape?: string[]; drapeBundle?: string; drape3?: string[]; drape3Bundle?: string };
   patches?: Patch[];
   cut3d?: { file?: string; mpp: number; soft: number[]; big?: number };
   terrain: { file: string; shape: [number, number]; step_m: number; tiles?: number; grid?: number[]; off?: number[]; land?: number[][]; origin?: number; holes?: string; holes_x0?: number; none?: boolean; fix?: { idx: string; val: string } };
