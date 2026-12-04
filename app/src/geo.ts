@@ -1,4 +1,4 @@
-import { program, loadImage, PEEK_GLSL } from './gl';
+import { program, loadImage, PICK_GLSL } from './gl';
 import { binary, json } from './data';
 import { MAP_M, GRID_GLSL, setGrid, type GridShape } from './coords';
 
@@ -67,10 +67,9 @@ flat in float v_r;
 out vec4 o;
 ${LIGHT}
 ${GRID_GLSL}
-${PEEK_GLSL}
+${PICK_GLSL}
 void main() {
   if (u_clip.z > u_clip.x && (v_map.x < u_clip.x || v_map.y < u_clip.y || v_map.x > u_clip.z || v_map.y > u_clip.w)) discard;
-  if (peeked(v_w)) discard;
   if (u_cutr.w > 1.5) {
     vec2 q = v_map.xy - u_cutr.xy;
     if (u_mat != 0 && q.x >= 0.0 && q.y >= 0.0 && q.x <= u_cutm.z && q.y <= u_cutm.w) discard;
@@ -84,6 +83,7 @@ void main() {
       if (c < 65535.0 && (!soft || (f & (big ? 2 : 1)) != 0) && v_map.z >= c / 16.0 - 2048.0) discard;
     }
   }
+  if (u_pick > 0.5) { o = packd(distance(v_w, u_eye)); return; }
   vec3 n = normalize(cross(dFdx(v_w), dFdy(v_w)));
   vec2 uv = v_map.xy / 10160.0 + 0.0503937;
   float rv = texture(u_red, uv).r;
@@ -164,6 +164,7 @@ class Pack {
   private rows: Float32Array;
   private sph: Float32Array;
   private cells: number[][] = [];
+  readonly box = [Infinity, Infinity, -Infinity, -Infinity];
   private mesh: Uint16Array;
   private stage: Float32Array;
   private pick: Int32Array;
@@ -222,12 +223,15 @@ class Pack {
     for (let j = 0; j < nc * nc; j++) {
       const a = cnt[j], b = cnt[j + 1];
       if (a === b) continue;
-      let lo = Infinity, hi = -Infinity, rmax = 0;
+      let lo = Infinity, hi = -Infinity, rmax = 0, x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
       for (let e = a; e < b; e++) {
-        const z = this.sph[e * 4 + 2], r = this.sph[e * 4 + 3];
+        const x = this.sph[e * 4], y = this.sph[e * 4 + 1], z = this.sph[e * 4 + 2], r = this.sph[e * 4 + 3];
         lo = Math.min(lo, z - r); hi = Math.max(hi, z + r); rmax = Math.max(rmax, r);
+        x0 = Math.min(x0, x - r); y0 = Math.min(y0, y - r); x1 = Math.max(x1, x + r); y1 = Math.max(y1, y + r);
       }
-      this.cells.push([(j % nc) * cs, Math.floor(j / nc) * cs, lo, hi, rmax, a, b - a]);
+      this.cells.push([(j % nc) * cs, Math.floor(j / nc) * cs, lo, hi, rmax, a, b - a, x0, y0, x1, y1]);
+      const B = this.box;
+      B[0] = Math.min(B[0], x0); B[1] = Math.min(B[1], y0); B[2] = Math.max(B[2], x1); B[3] = Math.max(B[3], y1);
     }
     this.stage = new Float32Array(n * 12);
     this.pick = new Int32Array(n);
@@ -246,6 +250,19 @@ class Pack {
     for (const a of ['a_r0', 'a_r1', 'a_r2']) { gl.enableVertexAttribArray(loc[a]); gl.vertexAttribDivisor(loc[a], 1); }
     gl.enableVertexAttribArray(loc.a_pos);
     gl.bindVertexArray(null);
+  }
+
+  clear(x: number, h: number, y: number, lim: number): number {
+    const s = this.sph;
+    let best = lim;
+    for (const c of this.cells) {
+      if (Math.hypot(Math.max(c[7] - x, 0, x - c[9]), Math.max(c[8] - y, 0, y - c[10]), Math.max(c[2] - h, 0, h - c[3])) >= best) continue;
+      for (let e = c[5], end = c[5] + c[6]; e < end; e++) {
+        const d = Math.hypot(s[e * 4] - x, s[e * 4 + 1] - y, s[e * 4 + 2] - h) - s[e * 4 + 3];
+        if (d < best) { if (d <= 0) return 0; best = d; }
+      }
+    }
+    return best;
   }
 
   draw(loc: Loc, u: Uni, planes: number[][], eye: number[], focal: number, minPx: number): number {
@@ -333,6 +350,8 @@ function upload(gl: WebGL2RenderingContext, all: Uint8Array, vbytes: number, iby
 
 export class Geo {
   ready = false;
+  packs = 0;
+  onPack: ((box: number[]) => void) | null = null;
   drawn = 0;
   private disposed = false;
   private base?: Pack;
@@ -353,7 +372,7 @@ export class Geo {
   flat = 0;
   grid: GridShape | null = null;
   cut: { tex: WebGLTexture | null; r: number[]; caps: Caps | null; hold?: number[] } | null = null;
-  peek = [0, 0, 0, 0];
+  pick = 0;
   fog = 0;
   soft = 0;
   big = 0;
@@ -361,7 +380,7 @@ export class Geo {
   constructor(private gl: WebGL2RenderingContext) {
     this.prog = program(gl, VS, FS);
     for (const a of ['a_pos', 'a_r0', 'a_r1', 'a_r2']) this.loc[a] = gl.getAttribLocation(this.prog, a);
-    for (const n of ['u_min', 'u_scale', 'u_vp', 'u_mat', 'u_red', 'u_rad', 'u_eye', 'u_span', 'u_fog', 'u_clip', 'u_mr', 'u_cut', 'u_cutr', 'u_cutm', 'u_flat', 'u_rock', 'u_peek']) this.u[n] = gl.getUniformLocation(this.prog, n);
+    for (const n of ['u_min', 'u_scale', 'u_vp', 'u_mat', 'u_red', 'u_rad', 'u_eye', 'u_span', 'u_fog', 'u_clip', 'u_mr', 'u_cut', 'u_cutr', 'u_cutm', 'u_flat', 'u_rock', 'u_pick']) this.u[n] = gl.getUniformLocation(this.prog, n);
   }
 
   async load(url: string, onReady: () => void, opts: { layout?: number; masks?: boolean; clip?: number[]; polar?: boolean } = {}) {
@@ -392,6 +411,7 @@ export class Geo {
     this.red = mask(red);
     this.rad = mask(rad);
     this.ready = true;
+    this.packs++;
     onReady();
   }
 
@@ -425,7 +445,10 @@ export class Geo {
         if (this.disposed || this.near.get(key) !== null) return;
         const r = records(raw as Uint8Array, 0, S.count);
         const meta: GMeta = { vbytes: 0, ibytes: 0, count: S.count, cell: 100, chunks: [], meshes: D.meshes, ...(at ? { fixed: [0, 0], sets: [[0, S.count]], place: { '00': [[0, at[1], at[2], at[3], at[4]]] } } : {}) };
-        this.near.set(key, new Pack(this.gl, this.loc, { meta, all: raw as Uint8Array, ...r }, 0, this.shared));
+        const p = new Pack(this.gl, this.loc, { meta, all: raw as Uint8Array, ...r }, 0, this.shared);
+        this.near.set(key, p);
+        this.packs++;
+        this.onPack?.(p.box);
         this.redraw();
       }, () => {
         if (this.near.get(key) === null) this.near.delete(key);
@@ -522,6 +545,13 @@ export class Geo {
     for (const t of [this.red, this.rad]) if (t) gl.deleteTexture(t);
   }
 
+  clear(x: number, h: number, y: number, lim: number): number {
+    if (!this.ready || !this.base) return lim;
+    let d = this.base.clear(x, h, y, lim);
+    for (const p of this.near.values()) if (p && d > 0) d = p.clear(x, h, y, d);
+    return d;
+  }
+
   draw(vp: Float32Array, eye: number[], focal: number, span: number, dist = 0) {
     if (!this.ready || !this.base) return;
     const gl = this.gl;
@@ -541,7 +571,7 @@ export class Geo {
     gl.uniform4fv(this.u.u_clip, this.clip);
     gl.uniform1f(this.u.u_flat, this.flat);
     gl.uniform3fv(this.u.u_rock, this.rock);
-    gl.uniform4fv(this.u.u_peek, this.peek);
+    gl.uniform1f(this.u.u_pick, this.pick);
     setGrid(gl, this.prog, this.grid, span);
     const c = this.cut;
     gl.activeTexture(gl.TEXTURE8); gl.bindTexture(gl.TEXTURE_2D, c?.tex ?? null);

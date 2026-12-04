@@ -8,7 +8,8 @@ import { UI, initialLayers, resLabel, measureSbw, keyboard, type UIHooks, type U
 import { fileTiles, bundleTiles, resetGL, type TileSource } from './gl';
 import { json, shared, fromB64, prefetch, LOCAL } from './data';
 import type { Layer, MapData, Point } from './types';
-import { loadMarks, saveMarks, markLayer, markPoints, worldKey, MARKS_KEY } from './marks';
+import { loadMarks, saveMarks, markLayer, markPoints, worldKey, allMarks, loadInk, saveInk, groups, groupName, noteText, isNote, groupOf, MARKS_KEY, INK_KEY, INK_COLORS, MAX_STROKE, type Mark, type Stroke, type Item } from './marks';
+import { Ink } from './ink';
 import { binds, pressed, held as keyHeld, norm, type Act } from './keys';
 import { seenLog, day } from './ddlog';
 import type { Catalog, Quests } from './types';
@@ -21,7 +22,7 @@ interface WorldId { w: World; layout: number; t?: number }
 type After = (m: Mounted) => void;
 interface Carry { w: string; mode: '2d' | '3d'; grid?: boolean; c2: number[]; cam: Cam; layers: string[]; ui: UIState }
 interface View { mode: '2d' | '3d'; c2: number[]; cam: Cam }
-interface Mounted { destroy: () => void; selectBy: (layer: string, pred: (p: Point) => boolean) => void; npc: (i: number) => void; place: (pi: number, qi: number, si: number) => void; carry: () => Carry }
+interface Mounted { destroy: () => void; selectBy: (layer: string, pred: (p: Point) => boolean) => void; npc: (i: number) => void; place: (pi: number, qi: number, si: number) => void; group: (g: string) => void; note: (i: number) => void; carry: () => Carry }
 interface Loaded { id: WorldId; data: MapData; terrain: Terrain; all: Layer[]; src: TileSource }
 const ROOFS_KEY = 'dune-map-roofs';
 const roofsPref = () => { try { return localStorage.getItem(ROOFS_KEY) === '1'; } catch { return false; } };
@@ -217,13 +218,25 @@ async function preload(L: Loaded): Promise<Seed[]> {
   return seeds;
 }
 
+const INK_COLOR = 'dune-map-ink-color';
+const HIDDEN = new Map<string, Set<string>>();
+
+function inkPref(): number {
+  try { const c = Number(localStorage.getItem(INK_COLOR) ?? 0); return Number.isInteger(c) && c >= 0 && c < INK_COLORS ? c : 0; } catch { return 0; }
+}
+
 function mount(gl: WebGL2RenderingContext, canvas: HTMLCanvasElement, L: Loaded, seeds: Seed[], switchTo: (id: WorldId, after?: After) => void, carry?: Carry): Mounted {
   const { data, terrain, src } = L;
   const markIcon = data.icons.mark ?? data.icons.pin;
   const wk = worldKey(data), mine = markLayer(markIcon), all = [...L.all, mine];
   for (const Lr of all) Lr.off = undefined;
-  const marks = loadMarks(wk);
-  mine.points = markPoints(marks, (x, y) => terrain.at(x, y));
+  const marks = loadMarks(wk), items = loadInk(wk), hid = HIDDEN.get(wk) ?? new Set<string>();
+  HIDDEN.set(wk, hid);
+  const drawn = () => items.filter((it): it is Stroke => !isNote(it) && !hid.has(groupOf(it)));
+  const lifted = new Map<string, number>(), recheck = new Set<string>();
+  let liftAt = 0;
+  const marked = () => markPoints(marks, (x, y) => terrain.at(x, y), (x, y) => { const t = lifted.get(`${x},${y}`); return t === undefined || t === -Infinity ? undefined : t; });
+  mine.points = marked();
   const flat = data.world === 'om' || HUBS.has(data.world ?? '');
   setGeo(data.world === 'dd' ? DEEP : data.world === 'polar' ? POLAR : flat ? { ...OVERLAND, size: data.size_m } : HAGGA);
   const ac = new AbortController(), sig = { signal: ac.signal };
@@ -238,14 +251,24 @@ function mount(gl: WebGL2RenderingContext, canvas: HTMLCanvasElement, L: Loaded,
   v3.overlays = map.overlays;
   v3.haz = map.haz;
   v3.overlayTex = (name) => map.overlay(name);
-  v3.patchTex = (ids) => map.patches3d(ids);
+  v3.patchTex = (ids, whole) => map.patches3d(ids, whole);
   for (const s of seeds) { map.seed(s.z, s.x, s.y, s.img); s.img.close(); }
+  const height = (x: number, y: number) => terrain.at(Math.min(Math.max(x, 0), MAP_M), Math.min(Math.max(y, 0), MAP_M));
+  const ink = new Ink(gl);
+  ink.set(drawn(), height);
+  map.ink = (view) => ink.draw2d(view, map.w, map.h, map.dpr);
+  v3.ink = (vp, eye) => ink.draw3d(vp, eye, v3.w, v3.h, v3.dpr);
   if (import.meta.env.DEV) (window as unknown as Record<string, unknown>).__map = { map, v3, gl, data };
   let mode: '2d' | '3d' = '2d';
   let drapeLoaded = false;
   const visible = initialLayers(data.world);
   visible.add('mine');
-  let here: { x: number; y: number; z?: number } | null = null;
+  visible.add('ink');
+  let inkOn = false, inkTool: 'pen' | 'erase' | 'text' = 'pen', inkColor = inkPref(), inkOk = true;
+  let stroke: { p: number[]; s: number[] } | null = null, erased: { was: Item[]; n: number } | null = null, textDown: { ed: boolean } | null = null;
+  const undo: Item[][] = [];
+  const snap = (was: Item[] = [...items]) => { undo.push(was); if (undo.length > 200) undo.shift(); };
+  let here: { x: number; y: number; z?: number } | null = null, pinUp = false, pinOwn = false;
   let kept: { cam: Cam; c2: number[] } | null = null, came: { cam: Cam; c2: number[] } | null = null;
   if (flat) map.grid = false;
   v3.grid = map.grid;
@@ -269,12 +292,15 @@ function mount(gl: WebGL2RenderingContext, canvas: HTMLCanvasElement, L: Loaded,
     const c = document.querySelector<HTMLElement>('.card');
     return window.innerWidth > 720 && c && !c.hidden && c.getClientRects().length ? Math.max(0, window.innerWidth - Math.round(c.getBoundingClientRect().left) + 12) : 0;
   };
+  let aim: number[] | null = null;
   const goTo = (x: number, y: number, z: number | undefined, px: number, want?: (top: number) => number, right = 0) => {
     ui.tip(null);
     ui.cursor(-1, -1, null);
     insets();
     const top = topInset(), ppm = want ? want(top) : arrival(mode === '2d' ? map.ppm : v3.ppm, top);
-    const done = () => { if (px) ui.flash(x, y, z ?? terrain.at(x, y), px * (mode === '2d' ? map.iconScale() : v3.iconScale())); redraw(); };
+    const at = [x, y, z ?? terrain.at(x, y)];
+    aim = at;
+    const done = () => { if (px) ui.flash(x, y, at[2], px * (mode === '2d' ? map.iconScale() : v3.iconScale())); redraw(); };
     if (mode === '2d') map.flyTo(x, y, ppm, done, top, right);
     else v3.flyTo(x, y, z, ppm, done, top, right);
     redraw();
@@ -303,23 +329,34 @@ function mount(gl: WebGL2RenderingContext, canvas: HTMLCanvasElement, L: Loaded,
     if (fly) goTo(p.x, p.y, p.z, Math.max(30, Lr.size * 1.45));
     redraw();
   };
-  const pin = (x: number, y: number, fly: boolean, z?: number, box?: number[]) => {
-    const g = terrain.at(x, y);
+  const top = (x: number, y: number) => { const t = v3.topAt(x, y); return t === null || Number.isNaN(t) ? undefined : t; };
+  const settle = (x: number, y: number, z: number | undefined, tol = 0.25) => z === undefined || !Number.isFinite(z) || Math.abs(z - (top(x, y) ?? terrain.at(x, y))) < tol ? undefined : z;
+  const hitAt = (sx: number, sy: number) => {
+    const s = v3.surfaceAt(sx, sy);
+    if (s) return s[3] < 0 ? [s[0], s[1], terrain.at(s[0], s[1]), 0.25] : [s[0], s[1], s[2], Math.max(0.25, s[3] * 0.005)];
+    const g = v3.groundAt(sx, sy);
+    return g ? [g[0], g[1], g[2], 0.25] : null;
+  };
+  const pin = (x: number, y: number, fly: boolean, z?: number, box?: number[], own = true) => {
+    const g = terrain.at(x, y), t = z === undefined ? v3.topAt(x, y) : null, at = z ?? (t !== null && !Number.isNaN(t) ? t : g);
     here = { x, y, z };
+    pinUp = z === undefined && t === null;
+    pinOwn = own;
     map.selected = null;
     v3.selected = null;
     map.pin = { x, y };
-    v3.pin = { x, y, z: z ?? g };
-    ui.showPin(x, y, z ?? g, g);
+    v3.pin = { x, y, z: at };
+    ui.showPin(x, y, at, g, z === undefined);
     if (fly && box) {
       const hw = Math.max(x - box[0], box[2] - x), hh = Math.max(y - box[1], box[3] - y);
-      goTo(x, y, z ?? g, 30, fitTo([x - hw, y - hh, x + hw, y + hh]));
-    } else if (fly) goTo(x, y, z ?? g, 30);
+      goTo(x, y, at, 30, fitTo([x - hw, y - hh, x + hw, y + hh]));
+    } else if (fly) goTo(x, y, at, 30);
     redraw();
   };
   const refreshMarks = () => {
     saveMarks(wk, marks);
-    mine.points = markPoints(marks, (x, y) => terrain.at(x, y));
+    liftAt = 0;
+    mine.points = marked();
     markers.set(mine);
     ui.setMine(mine);
     redraw();
@@ -328,7 +365,12 @@ function mount(gl: WebGL2RenderingContext, canvas: HTMLCanvasElement, L: Loaded,
   const can3d = !(data.world === 'om' || (HUBS.has(data.world ?? '') && !data.geo));
 
   const hooks: UIHooks = {
-    toggleLayer: (id, on) => { on ? visible.add(id) : visible.delete(id); redraw(); },
+    toggleLayer: (id, on) => {
+      on ? visible.add(id) : visible.delete(id);
+      if (!on && (v3.selected?.layer === id || (id === 'mine' && v3.pin && pinOwn))) clear();
+      if (id === 'ink') { if (!on && inkOn) setInk(false); hid.clear(); inkSync(); }
+      redraw();
+    },
     toggleOverlay: (name, on, alpha) => {
       if (name === 'haz:q') map.haz.q = on;
       else if (name === 'haz:d') map.haz.d = on;
@@ -343,7 +385,8 @@ function mount(gl: WebGL2RenderingContext, canvas: HTMLCanvasElement, L: Loaded,
       try { localStorage.setItem(ROOFS_KEY, on ? '1' : '0'); } catch { /* storage blocked */ }
       redraw();
     },
-    select, pin, clear,
+    select, clear,
+    pin: (x, y, fly, z, box) => pin(x, y, fly, settle(x, y, z), box),
     fit: (id) => {
       const Lr = all.find((l) => l.id === id), ps = Lr ? Lr.points.filter((_, i) => !Lr.off?.has(i)) : [];
       if (!Lr || !ps.length) return;
@@ -352,14 +395,94 @@ function mount(gl: WebGL2RenderingContext, canvas: HTMLCanvasElement, L: Loaded,
     },
     frame: (ps) => fitAll(ps),
     unmark: () => { map.selected = null; v3.selected = null; map.pin = null; v3.pin = null; redraw(); },
-    saveMark: (name, i) => {
-      if (i >= 0 && marks[i]) marks[i].name = name;
-      else if (here) { marks.push({ name, x: Math.round(here.x * 10) / 10, y: Math.round(here.y * 10) / 10, ...(here.z === undefined ? {} : { z: here.z }) }); i = marks.length - 1; }
+    saveMark: (name, i, at) => {
+      const put = (m: Mark, p: { x: number; y: number; z?: number }) => {
+        m.x = Math.round(p.x * 10) / 10; m.y = Math.round(p.y * 10) / 10;
+        const z = settle(m.x, m.y, p.z);
+        if (z === undefined) delete m.z; else m.z = Math.round(z * 10) / 10;
+        liftOne(m);
+      };
+      if (i >= 0 && marks[i]) { marks[i].name = name; if (at) put(marks[i], at); }
+      else if (here) { const m: Mark = { name, x: 0, y: 0 }; put(m, at ?? here); marks.push(m); i = marks.length - 1; }
       else return;
       refreshMarks();
       select('mine', i, false);
     },
-    deleteMark: (i) => { if (!marks[i]) return; marks.splice(i, 1); refreshMarks(); clear(); },
+    deleteMark: (i) => {
+      if (!marks[i]) return;
+      const s = v3.selected?.layer === 'mine' ? v3.selected.index : -1;
+      marks.splice(i, 1);
+      if (mine.off) {
+        const o = new Set<number>();
+        for (const k of mine.off) if (k !== i) o.add(k > i ? k - 1 : k);
+        mine.off = o.size ? o : undefined;
+      }
+      refreshMarks();
+      if (s === i) clear();
+      else if (s > i) select('mine', s - 1, false);
+      if (mine.off && mine.off.size >= marks.length) ui.setLayer('mine', false);
+    },
+    mark: (w, i) => {
+      const m = allMarks()[w]?.[i];
+      if (!m) return;
+      const same = (p: Point) => p.name === m.name && Math.abs(p.x - m.x) < 0.05 && Math.abs(p.y - m.y) < 0.05;
+      if (w === wk) { const k = mine.points.findIndex(same); if (k >= 0) select('mine', k, true); return; }
+      switchTo({ w: w as World, layout: L.id.layout, t: L.id.t }, (mm) => mm.selectBy('mine', same));
+    },
+    ink: (on) => setInk(on),
+    inkTool: (t) => { ui.endNote(true); inkTool = t; toolClass(); ui.inking(inkOn, inkTool, inkColor); },
+    inkColor: (c) => {
+      inkColor = c;
+      if (inkTool === 'erase') inkTool = 'pen';
+      try { localStorage.setItem(INK_COLOR, String(c)); } catch { /* storage blocked */ }
+      ui.noteColor(c);
+      toolClass();
+      ui.inking(inkOn, inkTool, inkColor);
+    },
+    inkUndo: () => inkUndo(),
+    inkClear: () => { ui.endNote(true); hooks.deleteGroup(''); },
+    inkSave: () => { ui.endNote(true); showGroup('', false, true); },
+    group: (w, g) => { if (w === wk) showGroup(g, true); else switchTo({ w: w as World, layout: L.id.layout, t: L.id.t }, (mm) => mm.group(g)); },
+    note: (w, i) => { if (w === wk) showNote(i); else switchTo({ w: w as World, layout: L.id.layout, t: L.id.t }, (mm) => mm.note(i)); },
+    groupOn: (g, on) => {
+      const all = [...groups(items).keys()];
+      if (on) {
+        if (!visible.has('ink')) { ui.setLayer('ink', true); for (const k of all) if (k !== g) hid.add(k); }
+        hid.delete(g);
+      } else {
+        hid.add(g);
+        if (all.every((k) => hid.has(k))) { ui.setLayer('ink', false); return; }
+      }
+      inkSync();
+    },
+    saveGroup: (from, to) => {
+      const n = groupName(to), G = groups(items);
+      if (!n || !G.has(from)) return;
+      const ex = [...G.keys()].find((k) => k && k !== from && k.toLowerCase() === n.toLowerCase()) ?? n;
+      if (ex !== from) {
+        snap();
+        items.forEach((it, k) => { if (groupOf(it) === from) items[k] = { ...it, g: ex }; });
+        hid.delete(from);
+        hid.delete(ex);
+        inkSaved();
+      }
+      showGroup(ex, false);
+    },
+    deleteGroup: (g) => {
+      if (!items.some((it) => groupOf(it) === g)) return;
+      ui.endNote(false);
+      snap();
+      for (let k = items.length - 1; k >= 0; k--) if (groupOf(items[k]) === g) items.splice(k, 1);
+      hid.delete(g);
+      inkSaved();
+    },
+    noteSave: (i, raw, p, c) => {
+      const t = noteText(raw), old = i >= 0 ? items[i] : undefined;
+      if (old && isNote(old)) {
+        if (t !== old.t || c !== old.c) { snap(); if (t) items[i] = { ...old, t, c }; else items.splice(i, 1); inkSaved(); return; }
+      } else if (i < 0 && t) { snap(); hid.delete(''); items.push({ c, t, p }); inkSaved(); return; }
+      inkSync();
+    },
     npc: (i) => {
       people(catalog).then((P) => {
         const e = P[i];
@@ -370,12 +493,18 @@ function mount(gl: WebGL2RenderingContext, canvas: HTMLCanvasElement, L: Loaded,
           if (k >= 0) { select(Lr.id, k, true); return; }
         }
         map.selected = null; v3.selected = null;
-        map.pin = { x: e.x, y: e.y }; v3.pin = { x: e.x, y: e.y, z: e.z };
+        map.pin = { x: e.x, y: e.y }; v3.pin = { x: e.x, y: e.y, z: e.z }; pinOwn = false;
         ui.showPerson(i);
         goTo(e.x, e.y, e.z, 30);
       }, () => {});
     },
-    points: (id) => { const Lr = all.find((l) => l.id === id); if (Lr) { markers.set(Lr); redraw(); } },
+    points: (id) => {
+      const Lr = all.find((l) => l.id === id), s = v3.selected;
+      if (!Lr) return;
+      markers.set(Lr);
+      if (s?.layer === id && Lr.off?.has(s.index)) clear();
+      redraw();
+    },
     quests,
     place: (pi, qi, si) => {
       quests().then((Q) => {
@@ -387,12 +516,14 @@ function mount(gl: WebGL2RenderingContext, canvas: HTMLCanvasElement, L: Loaded,
           if (w === 'om' || w === 'dd' || w === 'polar' || w === 'hagga' || HUBS.has(w)) switchTo(w === 'dd' && lay !== null ? { w: 'dd', layout: lay, t: Date.now() } : { w: w as World, layout: L.id.layout, t: L.id.t }, (m) => m.place(pi, qi, si));
           return;
         }
-        pin(x, y, false, z ?? undefined);
+        pin(x, y, false, z ?? undefined, undefined, false);
         void ui.quests().then(() => { if (alive) ui.showQuest(qi, si, pi); }, () => {}).then(() => { if (alive) goTo(x, y, z ?? undefined, 30); });
       }, () => {});
     },
     mode: (m) => {
       if (m === mode) return;
+      if (stroke) { stroke = null; ink.live(null, height); }
+      textDown = null;
       mode = m;
       map.stop(); v3.stop();
       ui.tip(null);
@@ -418,15 +549,33 @@ function mount(gl: WebGL2RenderingContext, canvas: HTMLCanvasElement, L: Loaded,
       ui.tip(null);
       ui.unflash();
       kept = null; came = null;
-      if (mode === '2d') map.home(); else v3.home();
+      if (mode === '2d') map.home(); else v3.home(undefined, map.insetTop);
       redraw();
     },
     redraw: () => redraw(),
     marksChanged: () => {
-      marks.splice(0, marks.length, ...loadMarks(wk));
-      mine.points = markPoints(marks, (x, y) => terrain.at(x, y));
-      markers.set(mine);
-      ui.setMine(mine);
+      const ni = loadInk(wk), nm = loadMarks(wk);
+      if (JSON.stringify(ni) !== JSON.stringify(items)) {
+        erased = null;
+        ui.endNote(false);
+        items.splice(0, items.length, ...ni);
+        undo.length = 0;
+        inkOk = true;
+        inkSync();
+      }
+      if (JSON.stringify(nm) !== JSON.stringify(marks)) {
+        const s = v3.selected?.layer === 'mine' ? marks[v3.selected.index] : undefined;
+        marks.splice(0, marks.length, ...nm);
+        mine.off = undefined;
+        liftAt = 0;
+        mine.points = marked();
+        markers.set(mine);
+        ui.setMine(mine);
+        if (s) {
+          const k = marks.findIndex((m) => m.name === s.name && Math.abs(m.x - s.x) < 0.05 && Math.abs(m.y - s.y) < 0.05);
+          if (k >= 0) select('mine', k, false); else clear();
+        }
+      }
       redraw();
     },
     world: (w, layout) => switchTo(layout === undefined ? { w, layout: L.id.layout, t: L.id.t } : { w, layout, t: Date.now() }),
@@ -437,16 +586,72 @@ function mount(gl: WebGL2RenderingContext, canvas: HTMLCanvasElement, L: Loaded,
     ui.flying(on);
     if (!on) ui.cursor(-1, -1, null);
     redraw();
-  });
+  }, (s) => ui.speed(s));
   if (import.meta.env.DEV) Object.assign((window as unknown as { __map: object }).__map, { flight });
   const canFly = !(data.world === 'om' || (HUBS.has(data.world ?? '') && !data.geo)) && !matchMedia('(pointer: coarse)').matches;
   hooks.fly = () => {
     if (flight.on) { flight.exit(); return; }
     if (!canFly) return;
+    setInk(false);
     if (mode === '2d') { ui.setMode('3d'); hooks.mode('3d'); }
     flight.enter();
   };
+  const inkSync = () => {
+    const G = groups(items);
+    for (const k of [...hid]) if (!G.has(k)) hid.delete(k);
+    if (!inkOn && visible.has('ink') && G.size && [...G.keys()].every((k) => hid.has(k))) { ui.setLayer('ink', false); return; }
+    ink.set(drawn(), height);
+    ui.setDrawings(items, hid, inkOk, undo.length > 0);
+    redraw();
+  };
+  const inkSaved = () => { inkOk = saveInk(wk, items); inkSync(); };
+  const toolClass = () => canvas.classList.toggle('text', inkOn && inkTool === 'text');
+  const reveal = (g: string) => {
+    if (!visible.has('ink')) {
+      ui.setLayer('ink', true);
+      const G = groups(items);
+      if (G.has(g)) for (const k of G.keys()) if (k !== g) hid.add(k);
+      inkSync();
+    } else if (hid.delete(g)) inkSync();
+  };
+  const groupPts = (g: string) => {
+    const ps: { x: number; y: number; z: number }[] = [];
+    for (const it of items) if (groupOf(it) === g) for (let k = 0; k < it.p.length; k += 3) ps.push({ x: it.p[k], y: it.p[k + 1], z: it.p[k + 2] });
+    return ps;
+  };
+  const showGroup = (g: string, fly: boolean, focus = false) => {
+    const ps = groupPts(g);
+    if (!ps.length) return;
+    reveal(g);
+    map.selected = null; v3.selected = null; map.pin = null; v3.pin = null;
+    ui.showGroup(g, focus);
+    if (fly) fitAll(ps);
+    redraw();
+  };
+  const showNote = (i: number) => {
+    const it = items[i];
+    if (!it || !isNote(it)) return;
+    if (it.g) showGroup(it.g, false); else { reveal(''); clear(); }
+    goTo(it.p[0], it.p[1], it.p[2], 24);
+  };
+  const setInk = (on: boolean) => {
+    if (on === inkOn) return;
+    if (on && flight.on) flight.exit();
+    inkOn = on;
+    if (stroke) { stroke = null; ink.live(null, height); }
+    eraseEnd();
+    ui.endNote(true);
+    textDown = null;
+    canvas.classList.toggle('ink', on);
+    toolClass();
+    ui.inking(on, inkTool, inkColor);
+    if (!on) inkSync();
+    else if (!visible.has('ink')) ui.setLayer('ink', true);
+    else if (hid.delete('')) inkSync();
+    redraw();
+  };
   ui.setMine(mine);
+  inkSync();
   people(catalog).then((P) => { if (alive) ui.setPeople(P); }, () => {});
   catalog().then((c) => { if (alive) ui.setCatalog(c); }, () => {});
 
@@ -458,6 +663,7 @@ function mount(gl: WebGL2RenderingContext, canvas: HTMLCanvasElement, L: Loaded,
     if (canvas.width !== cw || canvas.height !== ch) { canvas.width = cw; canvas.height = ch; }
     canvas.style.width = `${w}px`; canvas.style.height = `${h}px`;
     map.resize(w, h, dpr); v3.resize(w, h, dpr);
+    ui.placeBar();
     redraw();
   };
   window.addEventListener('resize', resize, sig);
@@ -481,17 +687,120 @@ function mount(gl: WebGL2RenderingContext, canvas: HTMLCanvasElement, L: Loaded,
 
   const pointers = new Map<number, { x: number; y: number }>();
   let moved = 0, pinch = 0, button = 0;
+  const pinCross = () => {
+    const h = hitAt((v3.w + v3.inset) / 2, (v3.h - v3.insetBottom) / 2);
+    if (h) pin(h[0], h[1], false, settle(h[0], h[1], h[2], h[3]));
+  };
+  const r1 = (v: number) => Math.round(v * 10) / 10;
+  const inkPoint = (sx: number, sy: number): number[] | null => {
+    if (mode === '3d') { const s = v3.surfaceAt(sx, sy); return s && [s[0], s[1], s[3] < 0 ? height(s[0], s[1]) : s[2]]; }
+    const [x, y] = map.toWorld(sx, sy);
+    return x >= 0 && y >= 0 && x <= MAP_M && y <= MAP_M ? [x, y, top(x, y) ?? height(x, y)] : null;
+  };
+  const inkAdd = (sx: number, sy: number) => {
+    if (!stroke) return;
+    const s = stroke.s, n = s.length;
+    if ((n && Math.hypot(sx - s[n - 2], sy - s[n - 1]) < 3) || n >= MAX_STROKE * 8) return;
+    const q = inkPoint(sx, sy);
+    if (!q) return;
+    stroke.p.push(r1(q[0]), r1(q[1]), r1(q[2]));
+    s.push(sx, sy);
+    ink.live(stroke.p.length >= 6 ? { c: inkColor, p: stroke.p } : null, height);
+    redraw();
+  };
+  const simplify = (p: number[], s: number[]): number[] => {
+    const n = p.length / 3, keep = new Uint8Array(n);
+    let mpp = Infinity;
+    for (let i = 1; i < n; i++) {
+      const w = Math.hypot(p[i * 3] - p[i * 3 - 3], p[i * 3 + 1] - p[i * 3 - 2], p[i * 3 + 2] - p[i * 3 - 1]), q = Math.hypot(s[i * 2] - s[i * 2 - 2], s[i * 2 + 1] - s[i * 2 - 1]);
+      if (q > 0.5 && w > 0) mpp = Math.min(mpp, w / q);
+    }
+    const tol = Number.isFinite(mpp) ? mpp * 0.8 : 0.05, stack: number[][] = [[0, n - 1]];
+    keep[0] = keep[n - 1] = 1;
+    while (stack.length) {
+      const [a, b] = stack.pop()!, A = [p[a * 3], p[a * 3 + 1], p[a * 3 + 2]], d = [p[b * 3] - A[0], p[b * 3 + 1] - A[1], p[b * 3 + 2] - A[2]], L = Math.hypot(d[0], d[1], d[2]);
+      let far = -1, fd = tol;
+      for (let i = a + 1; i < b; i++) {
+        const q = [p[i * 3] - A[0], p[i * 3 + 1] - A[1], p[i * 3 + 2] - A[2]];
+        const e = L > 1e-9 ? Math.hypot(q[1] * d[2] - q[2] * d[1], q[2] * d[0] - q[0] * d[2], q[0] * d[1] - q[1] * d[0]) / L : Math.hypot(q[0], q[1], q[2]);
+        if (e > fd) { fd = e; far = i; }
+      }
+      if (far >= 0) { keep[far] = 1; stack.push([a, far], [far, b]); }
+    }
+    let out: number[] = [];
+    for (let i = 0; i < n; i++) if (keep[i]) out.push(p[i * 3], p[i * 3 + 1], p[i * 3 + 2]);
+    if (out.length > MAX_STROKE * 3) { const k = Math.ceil((out.length / 3 - 1) / (MAX_STROKE - 1)), o: number[] = []; for (let i = 0; i < out.length / 3; i++) if (i % k === 0 || i === out.length / 3 - 1) o.push(out[i * 3], out[i * 3 + 1], out[i * 3 + 2]); out = o; }
+    return out;
+  };
+  const inkEnd = () => {
+    const s = stroke;
+    stroke = null;
+    ink.live(null, height);
+    if (s && s.p.length >= 6) {
+      snap();
+      hid.delete('');
+      items.push({ c: inkColor, p: simplify(s.p, s.s) });
+      inkSaved();
+    } else redraw();
+  };
+  const segDist = (px: number, py: number, a: number[], b: number[]) => {
+    const dx = b[0] - a[0], dy = b[1] - a[1], L = dx * dx + dy * dy, t = L ? Math.min(1, Math.max(0, ((px - a[0]) * dx + (py - a[1]) * dy) / L)) : 0;
+    return Math.hypot(a[0] + dx * t - px, a[1] + dy * t - py);
+  };
+  const touches = (st: Stroke, sx: number, sy: number) => {
+    let a: number[] | null = null;
+    for (let i = 0; i < st.p.length; i += 3) {
+      const b = mode === '2d' ? map.toScreen(st.p[i], st.p[i + 1]) : v3.screen(st.p[i], st.p[i + 1], st.p[i + 2]);
+      if (!Number.isFinite(b[0]) || !Number.isFinite(b[1])) { a = null; continue; }
+      if ((a ? segDist(sx, sy, a, b) : Math.hypot(b[0] - sx, b[1] - sy)) <= 10) return true;
+      a = b;
+    }
+    return false;
+  };
+  const inkErase = (sx: number, sy: number) => {
+    if (!erased) return;
+    const hit = new Set<number>();
+    items.forEach((it, k) => { if (!isNote(it) && !hid.has(groupOf(it)) && touches(it, sx, sy)) hit.add(k); });
+    const nk = ui.noteAt(sx, sy);
+    if (nk >= 0) hit.add(nk);
+    if (!hit.size) return;
+    for (const k of [...hit].sort((a, b) => b - a)) items.splice(k, 1);
+    erased.n += hit.size;
+    inkSync();
+  };
+  const eraseEnd = () => {
+    if (erased?.n) { snap(erased.was); inkSaved(); }
+    erased = null;
+  };
+  const inkUndo = () => {
+    if (stroke || erased || ui.endNote(false)) return;
+    const was = undo.pop();
+    if (!was) return;
+    items.splice(0, items.length, ...was);
+    inkSaved();
+  };
   canvas.addEventListener('pointerdown', (e) => {
     map.stop(); v3.stop();
-    if (flight.on && flight.locked) return;
+    const ed = ui.endNote(true);
+    if (flight.on && flight.locked) { if (e.button === 0) pinCross(); return; }
     if (flight.on) flight.relock();
     try { canvas.setPointerCapture(e.pointerId); } catch { /* lock pending */ }
     pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
     moved = 0; button = e.button;
-    if (pointers.size === 2) { const [a, b] = [...pointers.values()]; pinch = Math.hypot(a.x - b.x, a.y - b.y); }
+    if (pointers.size === 2) {
+      const [a, b] = [...pointers.values()]; pinch = Math.hypot(a.x - b.x, a.y - b.y);
+      if (stroke) { stroke = null; ink.live(null, height); redraw(); }
+      eraseEnd();
+      textDown = null;
+    }
+    if (inkOn && pointers.size === 1 && e.button === 0 && !flight.on) {
+      if (inkTool === 'erase') { erased = { was: [...items], n: 0 }; inkErase(e.clientX, e.clientY); }
+      else if (inkTool === 'text') textDown = { ed };
+      else { stroke = { p: [], s: [] }; inkAdd(e.clientX, e.clientY); }
+    }
   }, sig);
   const hover = (e: PointerEvent) => {
-    if (e.pointerType !== 'mouse' || pointers.size || flight.on) { ui.tip(null); return; }
+    if (e.pointerType !== 'mouse' || pointers.size || flight.on || inkOn) { ui.tip(null); if (inkOn) canvas.style.cursor = ''; return; }
     const hit = mode === '2d' ? map.pick(e.clientX, e.clientY) : v3.pick(e.clientX, e.clientY);
     const Lr = hit ? all.find((l) => l.id === hit.layer) : undefined;
     canvas.style.cursor = Lr ? 'pointer' : '';
@@ -515,6 +824,8 @@ function mount(gl: WebGL2RenderingContext, canvas: HTMLCanvasElement, L: Loaded,
     const dx = e.clientX - prev.x, dy = e.clientY - prev.y;
     pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
     moved += Math.abs(dx) + Math.abs(dy);
+    if (stroke) { inkAdd(e.clientX, e.clientY); return; }
+    if (erased) { inkErase(e.clientX, e.clientY); return; }
     if (flight.on) { flight.look(dx, dy, 0.004); return; }
     if (pointers.size === 2) {
       const [a, b] = [...pointers.values()];
@@ -534,25 +845,40 @@ function mount(gl: WebGL2RenderingContext, canvas: HTMLCanvasElement, L: Loaded,
     redraw();
   }, sig);
   canvas.addEventListener('pointerup', (e) => {
-    if (pointers.size === 1 && moved < 6 && !flight.on) {
+    if (stroke) inkEnd();
+    else if (erased) eraseEnd();
+    else if (textDown) {
+      if (pointers.size === 1 && moved < 6 && !flight.on) {
+        const k = ui.noteAt(e.clientX, e.clientY), it = k >= 0 ? items[k] : undefined, q = k < 0 && !textDown.ed ? inkPoint(e.clientX, e.clientY) : null;
+        if (it && isNote(it)) ui.editNote(k, it.p, it.c, it.t);
+        else if (q) ui.editNote(-1, q.map(r1), inkColor, '');
+      }
+      textDown = null;
+    }
+    else if (pointers.size === 1 && moved < 6 && !flight.on && !inkOn) {
       const hit = mode === '2d' ? map.pick(e.clientX, e.clientY) : v3.pick(e.clientX, e.clientY);
       if (hit) select(hit.layer, hit.index, false);
       else if (mode === '2d') {
         const [wx, wy] = map.toWorld(e.clientX, e.clientY);
         wx >= 0 && wy >= 0 && wx <= MAP_M && wy <= MAP_M ? pin(wx, wy, false) : clear();
       } else {
-        const g = v3.groundAt(e.clientX, e.clientY);
-        if (g) pin(g[0], g[1], false); else clear();
+        const h = hitAt(e.clientX, e.clientY);
+        if (h) pin(h[0], h[1], false, settle(h[0], h[1], h[2], h[3])); else clear();
       }
     }
     pointers.delete(e.pointerId);
     if (pointers.size < 2) pinch = 0;
   }, sig);
-  canvas.addEventListener('pointercancel', (e) => { pointers.delete(e.pointerId); pinch = 0; }, sig);
+  canvas.addEventListener('pointercancel', (e) => {
+    pointers.delete(e.pointerId); pinch = 0;
+    if (stroke) { stroke = null; ink.live(null, height); redraw(); }
+    eraseEnd();
+    textDown = null;
+  }, sig);
   canvas.addEventListener('wheel', (e) => {
     e.preventDefault();
     ui.tip(null);
-    if (flight.on) return;
+    if (flight.on) { flight.zoom(2 ** (e.deltaY / (e.deltaMode === 1 ? 6 : e.deltaMode === 2 ? 1 : 200))); return; }
     map.stop(); v3.stop();
     const f = Math.exp(-e.deltaY * (e.deltaMode === 1 ? 0.05 : 0.0016));
     if (mode === '2d') map.zoomAt(e.clientX, e.clientY, f); else v3.zoomAt(e.clientX, e.clientY, 1 / f);
@@ -564,13 +890,16 @@ function mount(gl: WebGL2RenderingContext, canvas: HTMLCanvasElement, L: Loaded,
     (t instanceof HTMLInputElement && /^(text|search|number|email|password|tel|url)$/.test(t.type)));
   const modOk = (m: string) => MOVE.some((a) => binds[a].includes(m));
   window.addEventListener('keydown', (e) => {
-    if (ui.rebinding) return;
+    if (ui.rebinding || e.isComposing || e.keyCode === 229) return;
     const t = typing(e.target);
     if (!(t && !e.ctrlKey && !e.metaKey && !e.altKey) && pressed('fly', e)) { e.preventDefault(); if (!e.repeat) hooks.fly(); return; }
     if (flight.key(e, true)) return;
+    if (e.key === 'Escape' && inkOn) { setInk(false); return; }
     if (e.key === 'Escape') { clear(); return; }
     if (t) return;
+    if (inkOn && (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && (e.key.toLowerCase() === 'z' || (!/^[a-z]$/i.test(e.key) && e.code === 'KeyZ'))) { e.preventDefault(); inkUndo(); return; }
     const one = (a: Act, f: () => void) => { if (!pressed(a, e)) return false; e.preventDefault(); if (!e.repeat) f(); return true; };
+    if (one('draw', () => setInk(!inkOn))) return;
     if (one('search', () => ui.focusSearch())) return;
     if (one('reset', () => hooks.reset())) return;
     if (one('mode', () => { if (!can3d) return; const m = mode === '2d' ? '3d' : '2d'; ui.setMode(m); hooks.mode(m); })) return;
@@ -582,7 +911,7 @@ function mount(gl: WebGL2RenderingContext, canvas: HTMLCanvasElement, L: Loaded,
     }
   }, sig);
   window.addEventListener('keyup', (e) => { flight.key(e, false); down.delete(norm(e.code)); }, sig);
-  window.addEventListener('storage', (e) => { if (e.key === MARKS_KEY) hooks.marksChanged(); }, sig);
+  window.addEventListener('storage', (e) => { if (e.key === MARKS_KEY || e.key === INK_KEY) hooks.marksChanged(); }, sig);
   window.addEventListener('blur', () => down.clear(), sig);
   const fileDrag = (e: DragEvent) => !!e.dataTransfer?.types.includes('Files');
   window.addEventListener('dragover', (e) => { if (fileDrag(e)) e.preventDefault(); }, sig);
@@ -615,8 +944,53 @@ function mount(gl: WebGL2RenderingContext, canvas: HTMLCanvasElement, L: Loaded,
     }
     if (f || r || z || (turn && mode === '3d')) { dirty = true; ui.tip(null); }
   };
+  const liftOne = (m: Mark) => {
+    const k = `${m.x},${m.y}`, t = m.z === undefined ? v3.topAt(m.x, m.y) : null;
+    if (t === null) return false;
+    recheck.delete(k);
+    const o = lifted.get(k) ?? -Infinity, v = Number.isNaN(t) ? o : Math.max(o, t);
+    lifted.set(k, v);
+    return v !== o;
+  };
+  const raise = (x: number, y: number, from: number, to: number) => {
+    if (v3.raise(x, y, from, to) && aim && aim[0] === x && aim[1] === y) aim[2] = to;
+    ui.liftH(to);
+  };
+  const lift = () => {
+    if (mode !== '3d' || !v3.geo.ready) return false;
+    let moved = false;
+    if (pinUp && here && v3.pin) {
+      const t = v3.topAt(here.x, here.y);
+      if (t !== null) {
+        pinUp = false;
+        if (!Number.isNaN(t)) { raise(here.x, here.y, v3.pin.z ?? terrain.at(here.x, here.y), t); v3.pin = { ...v3.pin, z: t }; moved = true; }
+      }
+    }
+    if (liftAt >= marks.length) return moved;
+    const s = v3.selected, from = s?.layer === 'mine' ? mine.points[s.index]?.z : undefined;
+    let changed = false, t0 = 0;
+    while (liftAt < marks.length) {
+      const m = marks[liftAt++], k = `${m.x},${m.y}`;
+      if (m.z !== undefined || (lifted.has(k) && !recheck.has(k))) continue;
+      if (liftOne(m)) changed = true;
+      const now = performance.now();
+      if (!t0) t0 = now;
+      else if (now - t0 > 3) break;
+    }
+    if (changed) {
+      mine.points = marked();
+      markers.set(mine);
+      const p = s?.layer === 'mine' ? mine.points[s.index] : undefined;
+      if (p && from !== undefined && Math.abs(p.z - from) > 0.01) raise(p.x, p.y, from, p.z);
+    }
+    return moved || changed;
+  };
+  v3.geo.onPack = (b) => {
+    for (const m of marks) if (m.z === undefined && m.x >= b[0] && m.x <= b[2] && m.y >= b[1] && m.y <= b[3]) { recheck.add(`${m.x},${m.y}`); liftAt = 0; }
+  };
   const tick = (now: number) => {
     keys(now);
+    if (lift()) dirty = true;
     if (mode === '2d' ? map.step(now) : v3.step(now)) dirty = true;
     if (flight.step(now)) {
       dirty = true;
@@ -632,12 +1006,14 @@ function mount(gl: WebGL2RenderingContext, canvas: HTMLCanvasElement, L: Loaded,
         ui.placeLabels((x, y) => map.toScreen(x, y), true, data.world === 'om' ? map.iconScale() : 0, visible, [map.inset, map.insetTop, map.w, map.h - map.insetBottom]);
         ui.placeFlash((x, y) => map.toScreen(x, y), 0);
         ui.placeRoute((x, y) => map.toScreen(x, y));
+        ui.placeNotes((x, y) => map.toScreen(x, y), visible.has('ink'));
       } else {
         v3.draw();
         ui.placeGrid((x, y) => v3.label(x, y), v3.grid);
         ui.placeLabels((x, y) => v3.screen(x, y), true);
         ui.placeFlash((x, y, z) => v3.screen(x, y, z), v3.rise);
         ui.placeRoute((x, y, z) => v3.screen(x, y, z));
+        ui.placeNotes((x, y, z) => v3.screen(x, y, z), visible.has('ink'));
       }
     }
   };
@@ -655,18 +1031,22 @@ function mount(gl: WebGL2RenderingContext, canvas: HTMLCanvasElement, L: Loaded,
     },
     npc: (i) => hooks.npc(i),
     place: (pi, qi, si) => hooks.place(pi, qi, si),
+    group: (g) => showGroup(g, true),
+    note: (i) => showNote(i),
     selectBy: (layer, pred) => {
       const Lr = all.find((l) => l.id === layer);
       const i = Lr ? Lr.points.findIndex(pred) : -1;
       if (Lr && i >= 0) select(layer, i, true);
     },
     destroy: () => {
+      ui.endNote(true);
       flight.exit();
+      canvas.classList.remove('ink', 'text');
       alive = false;
       ui.dispose();
       ac.abort();
       ro.disconnect();
-      if (!gl.isContextLost()) { map.dispose(); v3.dispose(); markers.dispose(); }
+      if (!gl.isContextLost()) { map.dispose(); v3.dispose(); markers.dispose(); ink.dispose(); }
     },
   };
 }

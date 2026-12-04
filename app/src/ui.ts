@@ -3,7 +3,8 @@ import type { Catalog, ChainRow, CItem, CNpc, Icons, Layer, MapData, Person, Poi
 import { hazardAt } from './hazard';
 import { readLog, saveSeen, day, clock, type Visit } from './ddlog';
 import { ACTS, HELD, binds, bind, chord, isMod, norm, keyName, first, resetKeys, isDefault, readLayout, type Act } from './keys';
-import { markCount, MAX_FILE } from './marks';
+import { markCount, allMarks, allInk, groups, isNote, groupName, MAX_FILE, MAX_NOTE, MAX_NAME, type Item, type Group, type Parts } from './marks';
+import { INK_RGB, INK_NAMES } from './ink';
 import * as mf from './markfile';
 import { isDone, setDone, stateOf, onProgress, needs, closers, unlocks, type QState } from './progress';
 
@@ -20,7 +21,20 @@ export interface UIHooks {
   fit(id: string): void;
   frame(ps: { x: number; y: number; z?: number }[]): void;
   unmark(): void;
-  saveMark(name: string, index: number): void;
+  saveMark(name: string, index: number, at?: { x: number; y: number; z?: number }): void;
+  mark(w: string, index: number): void;
+  ink(on: boolean): void;
+  inkTool(t: 'pen' | 'erase' | 'text'): void;
+  inkColor(c: number): void;
+  inkUndo(): void;
+  inkClear(): void;
+  inkSave(): void;
+  group(w: string, g: string): void;
+  groupOn(g: string, on: boolean): void;
+  saveGroup(from: string, to: string): void;
+  deleteGroup(g: string): void;
+  note(w: string, i: number): void;
+  noteSave(i: number, t: string, p: number[], c: number): void;
   npc(index: number): void;
   deleteMark(index: number): void;
   clear(): void;
@@ -104,6 +118,17 @@ const phone = () => window.matchMedia('(max-width: 720px)').matches;
 const TABS_KEY = 'dune-map-tabs';
 const PREFS = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.75 5h5.5M11.75 5h1.5M2.75 11h1.5M7.75 11h5.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><circle cx="10" cy="5" r="1.75" fill="none" stroke="currentColor" stroke-width="1.4"/><circle cx="6" cy="11" r="1.75" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>';
 const FRAME = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.75 6.25v-3.5h3.5M9.75 2.75h3.5v3.5M13.25 9.75v3.5h-3.5M6.25 13.25h-3.5v-3.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+const PEN = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M10.25 2.75l3 3-6.75 6.75-3.75.75.75-3.75zM8.75 4.25l3 3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+const ERASE = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5.75 13.25l-3-3 6.5-6.5 3 3zM5.25 7.75l3 3M5.75 13.25h7.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+const UNDO = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5.5 3.5 2.75 6.25 5.5 9M2.75 6.25h6.75a3.5 3.5 0 0 1 0 7H6.25" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+const BIN = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.75 4.25h10.5M6.25 4.25v-1.5h3.5v1.5M4.25 4.25l.6 8.1a1 1 0 0 0 1 .9h4.3a1 1 0 0 0 1-.9l.6-8.1" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+const TEXT = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.25 4.5V2.75h9.5V4.5M8 2.75v10.5M6 13.25h4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+const KEEP = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.25 2.75h7.5v10.5L8 10.25l-3.75 3z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>';
+const squig = (c = 0) => `<svg class="ico" viewBox="0 0 18 18" aria-hidden="true"><path d="M3 12.5c1.6-3.6 3.9-4.6 5.5-2.2s3.9 1.4 6.5-3.3" fill="none" stroke="${rgb(c)}" stroke-width="1.8" stroke-linecap="round"/></svg>`;
+const noteIco = (c: number) => `<svg class="ico" viewBox="0 0 18 18" aria-hidden="true"><path d="M4.5 4.75h9M9 4.75v9" fill="none" stroke="${rgb(c)}" stroke-width="1.8" stroke-linecap="round"/></svg>`;
+const tally = (e: Group) => [e.lines ? `${fmt(e.lines)} line${e.lines === 1 ? '' : 's'}` : '', e.notes ? `${fmt(e.notes)} note${e.notes === 1 ? '' : 's'}` : ''].filter(Boolean).join(' · ');
+const FILE_PARTS: Parts = { marks: true, ink: true };
+const rgb = (k: number) => `rgb(${(INK_RGB[k] ?? INK_RGB[0]).join(',')})`;
 const tabsOpen = (): Record<string, boolean> => { try { const v = JSON.parse(localStorage.getItem(TABS_KEY) ?? '{}'); return v && typeof v === 'object' ? v : {}; } catch { return {}; } };
 const finePointer = () => window.matchMedia('(hover: hover) and (pointer: fine)').matches;
 const STATE: Record<QState, string> = { done: 'Done', open: 'Available', locked: 'Locked', closed: 'Closed', off: 'Off in the game files' };
@@ -190,6 +215,18 @@ export class UI {
   private qShown: [number, number, number] | null = null;
   private unlockIx: number[][] | null = null;
   private routeEl!: HTMLElement;
+  private notesEl!: HTMLElement;
+  private menuEl!: HTMLElement;
+  private menuD: DOMStringMap | null = null;
+  private inkItems: Item[] = [];
+  private inkHid = new Set<string>();
+  private noteEls: { i: number; p: number[]; el: HTMLElement; w: number; h: number }[] = [];
+  private noteEp = -1;
+  private notesOn = true;
+  private ed: { el: HTMLInputElement; i: number; p: number[]; c: number } | null = null;
+  private measure: HTMLElement | null = null;
+  private proj: ((x: number, y: number, z: number) => [number, number]) | null = null;
+  private ac = new AbortController();
   private routePins: { x: number; y: number; z: number | null; nos: number[]; on: boolean; el: HTMLElement }[] = [];
   private offProgress: () => void = () => {};
 
@@ -202,16 +239,18 @@ export class UI {
       byGroup.get(L.group)!.push(L);
     }
     for (const ls of byGroup.values()) ls.sort((a, b) => LAYER_ORDER.indexOf(a.id) - LAYER_ORDER.indexOf(b.id));
-    const section = (title: string, body: string) => `<section><h2>${title}</h2>${body}</section>`;
+    const open = tabsOpen();
+    const section = (title: string, body: string, cls = '', hide = false) => `<details class="sec${cls}" data-sec="${title}"${open[`shut:${title}`] ? '' : ' open'}${hide ? ' hidden' : ''}><summary><span>${title}</span><span class="tools"><span class="scount"></span>${CHEV}</span></summary>${body}</details>`;
+    const grp = (id: string, icon: string, name: string, count: string, checked: boolean) => `<div class="pgrp"><label class="row exp"><input type="checkbox" data-layer="${id}" ${checked ? 'checked' : ''}>${icon}<span class="name">${esc(name)}</span><span class="count">${count}</span><button class="more" data-more="${id}" aria-expanded="false" aria-label="List ${esc(name.toLowerCase())}">${CHEV}</button></label><div class="pts" hidden></div></div>`;
     const dd = data.world === 'dd', om = data.world === 'om', hub = data.world === 'arrakeen' || data.world === 'harko', on = initialLayers(data.world);
     const layerRows = (ls: Layer[]) => ls.map((L) => this.row(`data-layer="${L.id}"`, this.icon(L.icon), L.name, fmt(L.points.length), on.has(L.id))).join('');
-    const peopleRows = (ls: Layer[]) => ls.map((L) => `<div class="pgrp"><label class="row exp"><input type="checkbox" data-layer="${L.id}" ${on.has(L.id) ? 'checked' : ''}>${this.icon(L.icon)}<span class="name">${esc(L.name)}</span><span class="count">${fmt(L.points.length)}</span><button class="more" data-more="${L.id}" aria-expanded="false" aria-label="List ${esc(L.name.toLowerCase())}">${CHEV}</button></label><div class="pts" hidden></div></div>`).join('');
+    const peopleRows = (ls: Layer[]) => ls.map((L) => grp(L.id, this.icon(L.icon), L.name, fmt(L.points.length), on.has(L.id))).join('');
     const w0 = data.world ?? 'hagga';
     const worlds = `<div class="worlds">${[['hagga', 'Hagga Basin'], ['dd', 'Deep Desert'], ['polar', 'Polar Cap'], ['om', 'Overland'], ['arrakeen', 'Arrakeen'], ['harko', 'Harko Village']].map(([k, nm]) => `<button data-world="${k}"${k === w0 ? ' class="on"' : ''}>${nm}</button>`).join('')}</div>`;
     const layouts = dd && data.layouts ? `<div class="kicker sub lay"><span>Weekly layout</span><button class="why" data-why>How it changes</button></div><div class="layouts">${data.layouts.map((n) => `<button data-layout="${n}" class="${n === data.layout ? 'on' : ''}${n === data.live ? ' live' : n === data.last ? ' last' : ''}"${n === data.live || n === data.last ? ` title="${esc(data.liveNote ?? '')}"` : ''}>${n + 1}</button>`).join('')}</div>` : '';
-    let html = `<div class="gridlabels"></div><div class="maplabels"></div><div class="route"></div><div class="flash" hidden></div><aside class="panel"><header><div class="kicker">Dune: Awakening</div>${worlds}${layouts}</header>
+    let html = `<div class="gridlabels"></div><div class="maplabels"></div><div class="route"></div><div class="notes"></div><div class="flash" hidden></div><aside class="panel"><header><div class="kicker">Dune: Awakening</div>${worlds}${layouts}</header>
       <div class="search"><div class="grab" aria-hidden="true"><i></i></div><input type="search" placeholder="${dd ? 'Search or enter sectors' : om ? 'Search places' : hub ? 'Search NPCs, items, quests' : 'Search places, NPCs, quests'}" spellcheck="false" autocomplete="off" enterkeyhint="search"></div>${om ? '' : '<form class="at"><div class="box"><input name="e" inputmode="decimal" placeholder="East" aria-label="East, metres" autocomplete="off"><input name="s" inputmode="decimal" placeholder="South" aria-label="South, metres" autocomplete="off"><input name="z" inputmode="decimal" placeholder="Height" aria-label="Height, metres; empty follows the ground" autocomplete="off"></div><button aria-label="Pin this position">Pin</button></form>'}<div class="results"></div><div class="scroll">`;
-    html += `<section class="mine" hidden><h2>Saved</h2>${this.row('data-layer="mine"', this.icon(data.icons.mark ?? data.icons.pin), 'My markers', '0', true)}</section>`;
+    html += section('Saved', grp('mine', this.icon(data.icons.mark ?? data.icons.pin), 'My markers', '0', true) + grp('ink', squig(), 'My drawings', '0', true), ' mine', true);
     const roofs = data.tiles.cut ? this.row('data-roofs="1"', '<span class="swatch roofs"></span>', 'Roofs', '', hooks.roofs) : '';
     const mapRows = (!om && isGridded(data.world) ? this.row('data-grid="1"', '<span class="swatch grid"></span>', 'Grid', '', true) : '') + roofs;
     if (mapRows) html += section('Map', mapRows);
@@ -223,18 +262,17 @@ export class UI {
     if (zones) html += section('Zones', zones);
     const advG = [...byGroup.entries()].filter(([g]) => !GROUP_ORDER.includes(g));
     const adv = advG.length === 1 ? layerRows(advG[0][1]) : advG.map(([g, ls]) => section(g, layerRows(ls))).join('');
-    const open = tabsOpen();
     const tab = (id: string, title: string, body: string, tools = '') => `<details class="tab ${id}" data-tab="${id}"${open[id] ? ' open' : ''}><summary><span>${title}</span><span class="tools">${tools}${CHEV}</span></summary>${body}</details>`;
     html += tab('quests', 'Quests', '<div class="tbody qlog"></div>', '<span class="qcount"></span>');
     if (!om && !hub && data.tracker.length) html += tab('tracker', '10,000 of each', data.tracker.map((t) =>
       `<div class="trow" data-id="${t.id}">${this.icon(t.icon)}<span class="name">${esc(t.name)}</span><input class="amt" inputmode="numeric" enterkeyhint="done" aria-label="Add ${esc(t.name)}"><button class="tick" aria-label="${esc(t.name)} done" aria-pressed="false"></button><span class="bar"><i></i></span></div>`).join(''), '<button class="undo" hidden>Undo</button><span class="done"></span>');
-    html += tab('file', 'Marker file', `<div class="tbody"><p class="fnote">Open merges one or more marker files into yours. Save writes all your markers to one file.</p><div class="fact"><button data-fopen>Open</button><button data-fsave>Save</button>${mf.canShare() ? '<button data-fshare>Share</button>' : ''}</div><p class="fres" aria-live="polite"></p></div>`, '<span class="fcount"></span>');
+    html += tab('file', 'Marker file', `<div class="tbody"><p class="fnote">Open merges one or more marker files into yours. Save writes the parts turned on below to one file.</p><div class="fparts">${this.row('data-fpart="marks"', this.icon(data.icons.mark ?? data.icons.pin), 'Markers', '', FILE_PARTS.marks)}${this.row('data-fpart="ink"', squig(), 'Drawings', '', FILE_PARTS.ink)}</div><div class="fact"><button data-fopen>Open</button><button data-fsave>Save</button>${mf.canShare() ? '<button data-fshare>Share</button>' : ''}</div><p class="fres" aria-live="polite"></p></div>`, '<span class="fcount"></span>');
     if (finePointer()) html += tab('keys', 'Settings', `<div class="tbody keys">${ACTS.map(([a, label]) => `<div class="krow"><span class="name">${label}</span><button class="kb" data-kb="${a}|0"></button><button class="kb" data-kb="${a}|1"></button></div>`).join('')}<div class="kfoot"><button class="kreset">Reset keys</button></div></div>`);
     if (adv) html += tab('advanced', 'Advanced', adv);
     html += `</div></aside>
-      <div class="mode"><div class="seg"${om || (hub && !data.geo) ? ' hidden' : ''}><button data-mode="2d" class="on">2D</button><button data-mode="3d">3D</button><button data-fly>Fly</button></div><button class="reset" aria-label="Reset view">${FRAME}</button>${finePointer() ? `<button class="prefs" aria-label="Settings" title="Settings">${PREFS}</button>` : ''}</div>
-      <div class="cross" hidden></div><div class="hint" hidden></div>
-      <div class="card" hidden></div><div class="readout"></div><div class="tip" hidden></div>`;
+      <div class="mode"><div class="seg"${om || (hub && !data.geo) ? ' hidden' : ''}><button data-mode="2d" class="on">2D</button><button data-mode="3d">3D</button><button data-fly>Fly</button></div><button class="reset" aria-label="Reset view">${FRAME}</button><button class="pen" aria-label="Draw" aria-pressed="false">${PEN}</button>${finePointer() ? `<button class="prefs" aria-label="Settings" title="Settings">${PREFS}</button>` : ''}</div>
+      <div class="cross" hidden></div><div class="hint" hidden></div><div class="speed" aria-hidden="true"></div><div class="inkbar" hidden>${INK_RGB.map((_, k) => `<button data-ic="${k}" style="--c:${rgb(k)}" aria-label="${INK_NAMES[k]}" title="${INK_NAMES[k]}"><i></i></button>`).join('')}<span class="sep"></span><button data-itx aria-label="Text" title="Text">${TEXT}</button><button data-it aria-label="Eraser" title="Eraser">${ERASE}</button><span class="sep"></span><button data-iu aria-label="Undo" title="Undo · Ctrl+Z">${UNDO}</button><button data-isv aria-label="Save as a drawing" title="Save as a drawing">${KEEP}</button><button data-ix aria-label="Clear unsaved" title="Clear unsaved">${BIN}</button></div>
+      <div class="card" hidden></div><div class="readout"></div><div class="tip" hidden></div><div class="menu" role="menu" hidden></div>`;
     root.innerHTML = html;
     this.card = root.querySelector('.card')!;
     this.readout = root.querySelector('.readout')!;
@@ -243,6 +281,8 @@ export class UI {
     this.tipEl = root.querySelector('.tip')!;
     this.flashEl = root.querySelector('.flash')!;
     this.routeEl = root.querySelector('.route')!;
+    this.notesEl = root.querySelector('.notes')!;
+    this.menuEl = root.querySelector('.menu')!;
     this.routeEl.addEventListener('click', (e) => {
       const t = (e.target as HTMLElement).closest<HTMLElement>('button');
       if (t) this.act({ ...t.dataset });
@@ -257,6 +297,20 @@ export class UI {
     this.initTabs();
     root.querySelector('.reset')!.addEventListener('click', () => hooks.reset());
     root.querySelector('.prefs')?.addEventListener('click', () => this.showTab('keys'));
+    const pen = root.querySelector<HTMLElement>('.pen')!;
+    pen.addEventListener('click', () => hooks.ink(!pen.classList.contains('on')));
+    const inkbar = root.querySelector<HTMLElement>('.inkbar')!;
+    inkbar.addEventListener('mousedown', (e) => { if ((e.target as HTMLElement).closest('button')) e.preventDefault(); });
+    inkbar.addEventListener('click', (e) => {
+      const b = (e.target as HTMLElement).closest<HTMLButtonElement>('button');
+      if (!b || b.disabled) return;
+      if (b.dataset.ic !== undefined) hooks.inkColor(+b.dataset.ic);
+      else if (b.dataset.itx !== undefined) hooks.inkTool(b.classList.contains('on') ? 'pen' : 'text');
+      else if (b.dataset.it !== undefined) hooks.inkTool(b.classList.contains('on') ? 'pen' : 'erase');
+      else if (b.dataset.iu !== undefined) hooks.inkUndo();
+      else if (b.dataset.isv !== undefined) hooks.inkSave();
+      else if (b.dataset.ix !== undefined) hooks.inkClear();
+    });
     const gl = root.querySelector('.gridlabels')!;
     const n = om ? 0 : Math.round(MAP_M / SECTOR_M);
     for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) {
@@ -278,17 +332,39 @@ export class UI {
     root.querySelector('[data-why]')?.addEventListener('click', () => this.showLayouts());
     root.querySelectorAll<HTMLInputElement>('input[data-layer]').forEach((el) => el.addEventListener('change', () => this.setLayer(el.dataset.layer!, el.checked)));
     const scroll = root.querySelector<HTMLElement>('.scroll')!;
-    scroll.addEventListener('scroll', () => scroll.classList.toggle('scrolled', scroll.scrollTop > 0), { passive: true });
+    scroll.addEventListener('scroll', () => { scroll.classList.toggle('scrolled', scroll.scrollTop > 0); this.closeMenu(); }, { passive: true });
     scroll.addEventListener('click', (e) => {
       const t = (e.target as HTMLElement).closest<HTMLElement>('button');
       if (!t || !scroll.contains(t)) return;
       if (t.dataset.more) { e.preventDefault(); this.expand(t); }
-      else if (t.dataset.hit) { e.preventDefault(); panel.classList.remove('tall'); this.act(t.dataset); }
+      else if (t.dataset.hit || t.dataset.group !== undefined) { e.preventDefault(); panel.classList.remove('tall'); this.act(t.dataset); }
     });
     scroll.addEventListener('change', (e) => {
       const t = e.target as HTMLInputElement;
       if (t.dataset.pt) { const [id, i] = t.dataset.pt.split('|'); this.setPoint(id, +i, t.checked); }
+      else if (t.dataset.gon !== undefined) this.hooks.groupOn(t.dataset.gon, t.checked);
+      else if (t.dataset.fpart) { FILE_PARTS[t.dataset.fpart as keyof Parts] = t.checked; this.fileCount(); }
+      this.secCount();
     });
+    scroll.addEventListener('contextmenu', (e) => {
+      const el = (e.target as HTMLElement).closest('.row.pt')?.querySelector<HTMLInputElement>('input[data-pt^="mine|"], input[data-gon]');
+      if (!el) return;
+      e.preventDefault();
+      this.menu(e.clientX, e.clientY, { ...el.dataset });
+    });
+    this.menuEl.addEventListener('click', (e) => {
+      const b = (e.target as HTMLElement).closest<HTMLButtonElement>('button'), d = this.menuD;
+      this.closeMenu();
+      if (!b || !d) return;
+      const show = b.dataset.m === 'show';
+      if (d.pt) { const i = +d.pt.split('|')[1]; if (show) this.hooks.select('mine', i, true); else this.hooks.deleteMark(i); }
+      else if (d.gon !== undefined) { if (show) this.hooks.group(data.world ?? 'hagga', d.gon); else this.hooks.deleteGroup(d.gon); }
+    });
+    const cap = { capture: true, signal: this.ac.signal };
+    window.addEventListener('pointerdown', (e) => { if (!this.menuEl.hidden && !this.menuEl.contains(e.target as Node)) this.closeMenu(); }, cap);
+    window.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !this.menuEl.hidden) { e.stopPropagation(); this.closeMenu(); } }, cap);
+    window.addEventListener('blur', () => this.closeMenu(), { signal: this.ac.signal });
+    window.addEventListener('resize', () => this.closeMenu(), { signal: this.ac.signal });
     root.querySelectorAll<HTMLInputElement>('input[data-res]').forEach((el) => el.addEventListener('change', () => this.setResource(el.dataset.res!, el.checked)));
     root.querySelectorAll<HTMLInputElement>('input[data-overlay]').forEach((el) => {
       el.addEventListener('change', () => hooks.toggleOverlay(el.dataset.overlay!, el.checked, 0.75));
@@ -312,7 +388,7 @@ export class UI {
     root.querySelector<HTMLButtonElement>('[data-fly]')?.addEventListener('click', () => hooks.fly());
     this.input.addEventListener('input', () => this.search(this.input.value));
     this.input.addEventListener('keydown', (e) => {
-      if (e.key !== 'Escape') return;
+      if (e.key !== 'Escape' || e.isComposing || e.keyCode === 229) return;
       e.stopPropagation();
       if (this.input.value) { this.input.value = ''; this.search(''); } else this.input.blur();
     });
@@ -342,6 +418,8 @@ export class UI {
       if (!t) return;
       if (t.tagName === 'A') e.preventDefault();
       if (t.classList.contains('x')) this.hooks.clear();
+      else if (t.dataset.gsave !== undefined) this.saveGroupFromCard();
+      else if (t.dataset.gdel !== undefined) this.hooks.deleteGroup(this.card.querySelector<HTMLInputElement>('input[data-gn]')?.dataset.gn ?? '');
       else if (t.dataset.save !== undefined) this.saveFromCard(+t.dataset.save);
       else if (t.dataset.del !== undefined) this.hooks.deleteMark(+t.dataset.del);
       else if (t.dataset.log !== undefined) this.card.querySelector<HTMLInputElement>('input[type=file]')?.click();
@@ -353,8 +431,11 @@ export class UI {
     });
     this.card.addEventListener('keydown', (e) => {
       const t = e.target as HTMLElement;
-      if (e.key === 'Enter' && t.matches('.act input')) { e.preventDefault(); this.saveFromCard(+(t.dataset.i ?? -1)); }
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Enter' && t.matches('input[data-gn]')) { e.preventDefault(); this.saveGroupFromCard(); }
+      else if (e.key === 'Enter' && t.matches('.act input, .pos input')) { e.preventDefault(); this.saveFromCard(+(this.card.querySelector<HTMLInputElement>('.act input')?.dataset.i ?? -1)); }
     });
+    this.card.addEventListener('input', (e) => { (e.target as HTMLElement).closest('.pos')?.classList.remove('bad'); });
   }
 
   private fitWorlds(box: HTMLElement) {
@@ -402,6 +483,7 @@ export class UI {
       this.root.querySelector<HTMLElement>('.panel')!.scrollTop = s.scroll[0];
       this.root.querySelector<HTMLElement>('.scroll')!.scrollTop = s.scroll[1];
     }
+    this.secCount();
   }
 
   private sheet(panel: HTMLElement) {
@@ -444,14 +526,240 @@ export class UI {
     hint.hidden = true;
     if (on) {
       const mv = (['fwd', 'left', 'back', 'right'] as Act[]).map(first), one = mv.every((k) => k.length === 1);
-      const bits: [string, string][] = [[one ? mv.join('') : mv.filter(Boolean).join(' '), 'move'], [first('up'), 'up'], [first('down'), 'down'], [first('fast'), 'faster'], ['Esc', 'exit']];
+      const bits: [string, string][] = [[one ? mv.join('') : mv.filter(Boolean).join(' '), 'move'], [first('up'), 'up'], [first('down'), 'down'], [first('fast'), 'faster'], ['Wheel', 'speed'], ['Click', 'pin'], ['Esc', 'exit']];
       hint.innerHTML = bits.filter(([k]) => k).map(([k, w]) => `<b>${esc(k)}</b> ${w}`).join('<i></i>');
       void hint.offsetWidth;
       hint.hidden = false;
       const ox = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--ox')) || 0;
       hint.style.left = `${Math.round(window.innerWidth / 2 + ox - hint.offsetWidth / 2)}px`;
     }
+    if (!on) this.speedEl().classList.remove('on');
     this.tip(null);
+  }
+
+  inking(on: boolean, tool: 'pen' | 'erase' | 'text', color: number) {
+    const pen = this.root.querySelector<HTMLElement>('.pen'), bar = this.root.querySelector<HTMLElement>('.inkbar')!;
+    pen?.classList.toggle('on', on);
+    pen?.setAttribute('aria-pressed', String(on));
+    pen?.style.setProperty('--ink', rgb(color));
+    bar.querySelectorAll<HTMLElement>('[data-ic]').forEach((b) => b.classList.toggle('on', tool !== 'erase' && +b.dataset.ic! === color));
+    bar.querySelector('[data-it]')!.classList.toggle('on', tool === 'erase');
+    bar.querySelector('[data-itx]')!.classList.toggle('on', tool === 'text');
+    bar.hidden = !on;
+    this.placeBar();
+  }
+
+  placeBar() {
+    const bar = this.root.querySelector<HTMLElement>('.inkbar');
+    if (!bar || bar.hidden) return;
+    const ox = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--ox')) || 0;
+    bar.style.left = `${Math.round(window.innerWidth / 2 + ox - bar.offsetWidth / 2)}px`;
+  }
+
+  private inkN = 0;
+  private inkRows = new Map<string, string>();
+  private resHtml = '';
+
+  setDrawings(items: Item[], hid: Set<string>, ok: boolean, undo: boolean) {
+    this.inkItems = items;
+    this.inkHid = hid;
+    const G = groups(items), box = this.root.querySelector<HTMLInputElement>('input[data-layer="ink"]'), grp = box?.closest<HTMLElement>('.pgrp');
+    this.inkN = G.size;
+    if (box && grp) {
+      grp.hidden = !G.size;
+      const shown = box.checked ? [...G.keys()].filter((g) => !hid.has(g)).length : 0;
+      grp.querySelector(':scope > .row .count')!.textContent = box.checked && shown < G.size ? `${fmt(shown)} of ${fmt(G.size)}` : fmt(G.size);
+      const pts = grp.querySelector<HTMLElement>('.pts')!;
+      if (pts.hidden) { pts.innerHTML = ''; this.inkRows.clear(); } else this.inkList(pts);
+    }
+    this.savedShown();
+    const bar = this.root.querySelector<HTMLElement>('.inkbar')!, loose = G.has('');
+    bar.classList.toggle('bad', !ok);
+    if (ok) bar.removeAttribute('title'); else bar.title = "Not saved: this browser's storage is full or blocked";
+    bar.querySelector<HTMLButtonElement>('[data-iu]')!.disabled = !undo;
+    bar.querySelector<HTMLButtonElement>('[data-isv]')!.disabled = !loose;
+    bar.querySelector<HTMLButtonElement>('[data-ix]')!.disabled = !loose;
+    this.buildNotes();
+    this.groupCard();
+    this.fileCount();
+    this.secCount();
+    if (this.results.innerHTML) this.search(this.input.value);
+  }
+
+  showGroup(g: string, focus = false) {
+    const G = groups(this.inkItems), e = G.get(g);
+    if (!e) return;
+    const others = [...G.keys()].filter((k) => k && k !== g);
+    const list = others.length ? `<datalist id="gnames">${others.map((k) => `<option value="${esc(k)}">`).join('')}</datalist>` : '';
+    const tail = `<div class="act"><input data-gn="${esc(g)}" maxlength="${MAX_NAME}" value="${esc(g)}" placeholder="Name this drawing" aria-label="Drawing name" autocomplete="off"${list ? ' list="gnames"' : ''}><button data-gsave>Save</button><button data-gdel>Delete</button></div>${list}`;
+    this.open(squig(e.c), g || 'New drawing', g ? 'Drawing' : 'Not saved', [`<dt>Contains</dt><dd class="gtally">${esc(tally(e))}</dd>`], '', tail, `g:${g}`);
+    if (focus) { const i = this.card.querySelector<HTMLInputElement>('input[data-gn]')!; i.focus(); i.select(); }
+  }
+
+  private groupCard() {
+    if (this.card.hidden || !this.cardKey.startsWith('g:')) return;
+    const e = groups(this.inkItems).get(this.cardKey.slice(2));
+    if (!e) { this.hide(); return; }
+    const d = this.card.querySelector('.gtally');
+    if (d) d.textContent = tally(e);
+  }
+
+  private saveGroupFromCard() {
+    const i = this.card.querySelector<HTMLInputElement>('input[data-gn]');
+    if (!i) return;
+    if (!groupName(i.value)) { i.focus(); return; }
+    this.hooks.saveGroup(i.dataset.gn ?? '', i.value);
+  }
+
+  private buildNotes() {
+    for (const n of this.noteEls) n.el.remove();
+    this.noteEls = [];
+    const ed = this.ed;
+    this.inkItems.forEach((it, i) => {
+      if (!isNote(it) || this.inkHid.has(it.g ?? '') || ed?.i === i) return;
+      const el = document.createElement('span');
+      el.textContent = it.t;
+      el.hidden = true;
+      el.style.setProperty('--c', rgb(it.c));
+      this.notesEl.appendChild(el);
+      this.noteEls.push({ i, p: it.p, el, w: 0, h: 0 });
+    });
+    this.noteEp = -1;
+    if (this.proj) this.placeNotes(this.proj, this.notesOn);
+  }
+
+  placeNotes(toScreen: (x: number, y: number, z: number) => [number, number], on: boolean) {
+    this.proj = toScreen;
+    this.notesOn = on;
+    if (this.noteEp !== fontEpoch) {
+      this.noteEp = fontEpoch;
+      for (const n of this.noteEls) n.el.hidden = false;
+      for (const n of this.noteEls) { n.w = n.el.offsetWidth; n.h = n.el.offsetHeight; }
+    }
+    const W = window.innerWidth, H = window.innerHeight;
+    for (const n of this.noteEls) {
+      const [sx, sy] = on ? toScreen(n.p[0], n.p[1], n.p[2]) : [NaN, NaN];
+      const show = sx > -n.w && sy > -n.h && sx < W + n.w && sy < H + n.h;
+      n.el.hidden = !show;
+      if (show) n.el.style.transform = `translate(${Math.round(sx - n.w / 2)}px, ${Math.round(sy - n.h / 2)}px)`;
+    }
+    this.placeEd();
+  }
+
+  private placeEd() {
+    const ed = this.ed, f = this.proj;
+    if (!ed) return;
+    const [sx, sy] = f ? f(ed.p[0], ed.p[1], ed.p[2]) : [NaN, NaN], ok = Number.isFinite(sx) && Number.isFinite(sy);
+    ed.el.style.visibility = ok ? '' : 'hidden';
+    if (ok) ed.el.style.transform = `translate(${Math.round(sx - ed.el.offsetWidth / 2)}px, ${Math.round(sy - ed.el.offsetHeight / 2)}px)`;
+  }
+
+  noteAt(x: number, y: number): number {
+    if (!this.notesOn) return -1;
+    for (let k = this.noteEls.length - 1; k >= 0; k--) {
+      const n = this.noteEls[k];
+      if (n.el.hidden) continue;
+      const r = n.el.getBoundingClientRect();
+      if (x >= r.left - 4 && x <= r.right + 4 && y >= r.top - 4 && y <= r.bottom + 4) return n.i;
+    }
+    return -1;
+  }
+
+  editNote(i: number, p: number[], c: number, t: string) {
+    this.endNote(true);
+    const el = document.createElement('input');
+    el.className = 'noteed';
+    el.maxLength = MAX_NOTE;
+    el.value = t;
+    el.placeholder = 'Type a note';
+    el.autocomplete = 'off';
+    el.spellcheck = false;
+    el.enterKeyHint = 'done';
+    el.setAttribute('aria-label', 'Note');
+    el.style.setProperty('--c', rgb(c));
+    this.ed = { el, i, p, c };
+    this.notesEl.appendChild(el);
+    el.addEventListener('keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); this.endNote(true); }
+      else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); this.endNote(false); }
+    });
+    el.addEventListener('input', () => this.sizeEd());
+    el.addEventListener('blur', () => { if (this.ed?.el === el) this.endNote(true); });
+    this.sizeEd();
+    this.buildNotes();
+    el.focus({ preventScroll: true });
+    el.setSelectionRange(t.length, t.length);
+  }
+
+  endNote(commit: boolean): boolean {
+    const ed = this.ed;
+    if (!ed) return false;
+    this.ed = null;
+    const t = ed.el.value;
+    ed.el.remove();
+    if (commit) this.hooks.noteSave(ed.i, t, ed.p, ed.c);
+    else this.buildNotes();
+    return true;
+  }
+
+  noteColor(c: number) {
+    if (!this.ed) return;
+    this.ed.c = c;
+    this.ed.el.style.setProperty('--c', rgb(c));
+  }
+
+  private sizeEd() {
+    const ed = this.ed;
+    if (!ed) return;
+    const m = (this.measure ??= Object.assign(document.createElement('span'), { className: 'nm' }));
+    if (!m.isConnected) this.notesEl.appendChild(m);
+    m.style.font = getComputedStyle(ed.el).font;
+    m.textContent = ed.el.value || ed.el.placeholder;
+    ed.el.style.width = `${Math.min(260, Math.ceil(m.getBoundingClientRect().width) + 16)}px`;
+    this.placeEd();
+  }
+
+  private menu(x: number, y: number, d: DOMStringMap) {
+    this.menuD = d;
+    const m = this.menuEl;
+    m.innerHTML = '<button role="menuitem" data-m="show">Show on the map</button><button role="menuitem" data-m="del">Delete</button>';
+    m.hidden = false;
+    const w = m.offsetWidth, h = m.offsetHeight;
+    m.style.transform = `translate(${Math.round(Math.max(8, Math.min(x, window.innerWidth - w - 8)))}px, ${Math.round(Math.max(8, Math.min(y, window.innerHeight - h - 8)))}px)`;
+  }
+
+  private closeMenu() {
+    if (this.menuEl.hidden) return;
+    this.menuEl.hidden = true;
+    this.menuD = null;
+  }
+
+  private secCount() {
+    this.root.querySelectorAll<HTMLDetailsElement>('details.sec').forEach((d) => {
+      const n = d.open ? 0 : [...d.querySelectorAll<HTMLInputElement>('.row:not(.pt) > input:checked')].filter((el) => !el.closest('[hidden]')).length;
+      const c = d.querySelector(':scope > summary .scount');
+      if (c) c.textContent = n ? fmt(n) : '';
+    });
+  }
+
+  private savedShown() {
+    const sec = this.root.querySelector<HTMLElement>('.sec.mine');
+    if (sec) sec.hidden = !(this.mine?.points.length || this.inkN);
+  }
+
+  private speedT = 0;
+  private speedEl() { return this.root.querySelector<HTMLElement>('.speed')!; }
+
+  speed(v: number) {
+    const el = this.speedEl(), hint = this.root.querySelector<HTMLElement>('.hint')!;
+    hint.hidden = true;
+    el.innerHTML = `<b>${v < 10 ? v.toFixed(1) : fmt(Math.round(v))}</b> m/s`;
+    const ox = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--ox')) || 0;
+    el.style.left = `${Math.round(window.innerWidth / 2 + ox - el.offsetWidth / 2)}px`;
+    el.classList.add('on');
+    clearTimeout(this.speedT);
+    this.speedT = window.setTimeout(() => el.classList.remove('on'), 1200);
   }
 
   showLayouts() {
@@ -530,8 +838,25 @@ export class UI {
   private saveFromCard(i: number) {
     const input = this.card.querySelector<HTMLInputElement>('.act input');
     const name = (input?.value ?? '').trim().slice(0, 40);
-    if (!name) { input?.focus(); return; }
-    this.hooks.saveMark(name, i);
+    const pos = this.card.querySelector<HTMLElement>('.pos');
+    let at: { x: number; y: number; z?: number } | undefined;
+    if (pos) {
+      const els = ['e', 's', 'z'].map((n) => pos.querySelector<HTMLInputElement>(`input[name="${n}"]`)!);
+      if (els.some((el) => el.value.trim() !== el.dataset.v)) {
+        const num = (el: HTMLInputElement) => { const t = el.value.trim().replace(',', '.'); return t === '' ? NaN : Number(t); };
+        const [x, y, z] = els.map(num), free = els[2].value.trim() === '';
+        const ok = x >= 0 && y >= 0 && x <= MAP_M && y <= MAP_M && (free || Math.abs(z) <= 10000);
+        pos.classList.toggle('bad', !ok);
+        if (!ok) return;
+        at = { x, y, z: free ? undefined : z };
+      }
+    }
+    if (!name) {
+      if (i < 0 && at) this.hooks.pin(at.x, at.y, true, at.z);
+      else input?.focus();
+      return;
+    }
+    this.hooks.saveMark(name, i, at);
   }
 
   setCatalog(c: Catalog) {
@@ -540,9 +865,8 @@ export class UI {
     for (const it of c.items) for (const j of it.s ?? []) { const m = by.get(j) ?? new Map<string, number>(); m.set(it.c, (m.get(it.c) ?? 0) + 1); by.set(j, m); }
     for (const [j, m] of by) this.sells.set(j, words([...m].sort((a, b) => b[1] - a[1])[0][0]));
     const L = this.layer('vendor');
-    if (L) this.root.querySelectorAll<HTMLElement>('.pts .row.pt').forEach((r) => {
-      const [id, i] = r.querySelector<HTMLInputElement>('input')!.dataset.pt!.split('|');
-      if (id === 'vendor') r.querySelector('.sub')!.textContent = this.where(L, L.points[+i]);
+    if (L) this.root.querySelectorAll<HTMLInputElement>('.pts input[data-pt^="vendor|"]').forEach((el) => {
+      el.closest('.row')!.querySelector('.sub')!.textContent = this.where(L, L.points[+el.dataset.pt!.split('|')[1]]);
     });
     this.root.querySelectorAll<HTMLElement>('.pts').forEach((b) => b.classList.toggle('two', [...b.querySelectorAll('.sub')].some((s) => !!s.textContent)));
   }
@@ -589,16 +913,25 @@ export class UI {
 
   setMine(L: Layer) {
     this.mine = L;
-    const sec = this.root.querySelector<HTMLElement>('section.mine');
-    if (!sec) return;
-    sec.hidden = !L.points.length;
-    sec.querySelector('.count')!.textContent = String(L.points.length);
+    const grp = this.root.querySelector('input[data-layer="mine"]')?.closest<HTMLElement>('.pgrp'), pts = grp?.querySelector<HTMLElement>('.pts');
+    if (grp) grp.hidden = !L.points.length;
+    if (pts) { pts.innerHTML = ''; if (!pts.hidden) this.fillPts(L, pts); }
+    this.syncPts('mine');
+    this.savedShown();
     this.fileCount();
     if (this.results.innerHTML) this.search(this.input.value);
   }
 
-  private actions(i: number, name: string) {
-    return `<div class="act"><input data-i="${i}" maxlength="40" value="${esc(name)}" placeholder="Name this spot" aria-label="Marker name" autocomplete="off"><button data-save="${i}">Save</button>${i >= 0 ? `<button data-del="${i}">Delete</button>` : ''}</div>`;
+  private actions(i: number, name: string, x: number, y: number, z: number, free: boolean) {
+    const v = (n: number) => String(Math.round(n * 10) / 10);
+    const box = (n: string, k: string, val: string, label: string, ph = '') => `<label><span>${k}</span><input name="${n}" inputmode="decimal" value="${val}" data-v="${val}"${ph ? ` placeholder="${ph}"` : ''} aria-label="${label}" autocomplete="off"></label>`;
+    const pos = `<div class="pos">${box('e', 'E', v(x), 'East, metres')}${box('s', 'S', v(y), 'South, metres')}${box('z', 'H', free ? '' : v(z), 'Height, metres; empty sits on the surface', v(z))}</div>`;
+    return `${pos}<div class="act"><input data-i="${i}" maxlength="40" value="${esc(name)}" placeholder="Name this spot" aria-label="Marker name" autocomplete="off"><button data-save="${i}">Save</button>${i >= 0 ? `<button data-del="${i}">Delete</button>` : ''}</div>`;
+  }
+
+  liftH(z: number) {
+    const i = this.card.querySelector<HTMLInputElement>('.pos input[name="z"]');
+    if (i && !i.value.trim()) i.placeholder = String(Math.round(z * 10) / 10);
   }
 
   private initTracker() {
@@ -676,6 +1009,13 @@ export class UI {
       if (d.open) o[d.dataset.tab!] = true; else delete o[d.dataset.tab!];
       saveTabs(o);
     }));
+    root.querySelectorAll<HTMLDetailsElement>('details.sec').forEach((d) => d.addEventListener('toggle', () => {
+      const o = tabsOpen(), k = `shut:${d.dataset.sec}`;
+      if (d.open) delete o[k]; else o[k] = true;
+      saveTabs(o);
+      this.secCount();
+    }));
+    this.secCount();
     const ql = root.querySelector<HTMLDetailsElement>('details.tab.quests');
     if (ql) {
       const fill = () => { if (ql.open) void this.quests().then(() => this.paintLog(), () => {}); };
@@ -700,9 +1040,9 @@ export class UI {
     this.fileCount();
     root.querySelector('[data-fopen]')?.addEventListener('click', () => { void mf.pick().then((fs) => { if (fs.length) void this.importMarks(fs); }); });
     root.querySelector('[data-fsave]')?.addEventListener('click', () => {
-      void mf.save().then((r) => { if (r !== 'cancelled') this.fileNote(r === 'saved' ? `Saved to ${mf.linkedName()}` : r === 'blocked' ? 'This browser does not let the map store markers.' : 'Saved to your downloads'); });
+      void mf.save({ ...FILE_PARTS }).then(({ r, name }) => { if (r !== 'cancelled') this.fileNote(r === 'saved' ? `Saved to ${name}` : r === 'blocked' ? 'This browser does not let the map store markers.' : 'Saved to your downloads'); });
     });
-    root.querySelector('[data-fshare]')?.addEventListener('click', () => { void mf.share(); });
+    root.querySelector('[data-fshare]')?.addEventListener('click', () => { void mf.share({ ...FILE_PARTS }); });
     const keys = root.querySelector<HTMLElement>('.tbody.keys');
     if (keys) {
       void readLayout().then(() => this.paintKeys());
@@ -720,8 +1060,14 @@ export class UI {
   private fileCount() {
     const el = this.root.querySelector('.fcount');
     if (!el) return;
-    const c = markCount();
-    el.textContent = c.marks ? `${fmt(c.marks)}` : '';
+    const c = markCount(), n = c.marks + c.ink;
+    el.textContent = n ? fmt(n) : '';
+    for (const [k, v] of [['marks', c.marks], ['ink', c.ink]] as const) {
+      const r = this.root.querySelector(`input[data-fpart="${k}"]`)?.closest('.row')?.querySelector('.count');
+      if (r) r.textContent = v ? fmt(v) : '';
+    }
+    const none = !FILE_PARTS.marks && !FILE_PARTS.ink;
+    this.root.querySelectorAll<HTMLButtonElement>('[data-fsave], [data-fshare]').forEach((b) => { b.disabled = none; });
   }
 
   private fileNote(t: string) {
@@ -731,15 +1077,18 @@ export class UI {
 
   async importMarks(files: File[]) {
     const r = await mf.readIn(files);
-    if (r.saved) this.hooks.marksChanged();
+    const am = r.marksOk ? r.added : 0, al = r.inkOk ? r.lines : 0, an = r.inkOk ? r.notes : 0;
+    if (am || al || an) this.hooks.marksChanged();
     this.fileCount();
     const d = this.root.querySelector<HTMLDetailsElement>('details.tab.file');
     if (d && !d.open) d.open = true;
     const n = (k: number, w: string) => `${fmt(k)} ${w}${k === 1 ? '' : 's'}`;
-    const parts: string[] = [];
-    if (!r.saved) parts.push(`${n(r.added, 'marker')} could not be stored: this browser's storage is full or blocked.`);
-    else if (r.files) parts.push(`${r.added ? `Added ${n(r.added, 'marker')}` : 'No new markers'} from ${n(r.files, 'file')}${r.same ? `; ${fmt(r.same)} already here` : ''}.`);
+    const list = (xs: [number, string][]) => { const t = xs.filter(([k]) => k).map(([k, w]) => n(k, w)); return t.length > 1 ? `${t.slice(0, -1).join(', ')} and ${t[t.length - 1]}` : t.join(''); };
+    const parts: string[] = [], got = list([[am, 'marker'], [al, 'line'], [an, 'note']]), lost = list([[r.added - am, 'marker'], [r.lines - al, 'line'], [r.notes - an, 'note']]);
+    if (r.files && (got || !lost)) parts.push(`${got ? `Added ${got}` : 'Nothing new'} from ${n(r.files, 'file')}${r.same ? `; ${fmt(r.same)} already here` : ''}.`);
+    if (lost) parts.push(`${lost} could not be stored: this browser's storage is full or blocked.`);
     if (r.cut) parts.push(`${n(r.cut, 'marker')} past the first ${fmt(MAX_FILE)} in a file ${r.cut === 1 ? 'was' : 'were'} left out.`);
+    if (r.inkCut) parts.push(`${fmt(r.inkCut)} ${r.inkCut === 1 ? 'line or note' : 'lines or notes'} past the first ${fmt(MAX_FILE * 10)} drawn points in a file ${r.inkCut === 1 ? 'was' : 'were'} left out.`);
     if (r.bad) parts.push(`${n(r.bad, 'file')} could not be read as a marker file.`);
     this.fileNote(parts.join(' '));
   }
@@ -765,6 +1114,8 @@ export class UI {
     const fly = this.root.querySelector<HTMLElement>('[data-fly]'), reset = this.root.querySelector<HTMLElement>('.reset');
     if (fly) fly.title = `Flight mode${first('fly') ? ` · ${first('fly')}` : ''}`;
     if (reset) reset.title = `Reset view${first('reset') ? ` · ${first('reset')}` : ''}`;
+    const pen = this.root.querySelector<HTMLElement>('.pen');
+    if (pen) pen.title = `Draw${first('draw') ? ` · ${first('draw')}` : ''}`;
   }
 
   private listen(b: HTMLButtonElement) {
@@ -818,6 +1169,7 @@ export class UI {
     if (!g) return;
     g.checked = !g.checked;
     this.hooks.toggleGrid(g.checked);
+    this.secCount();
   }
 
   icon(i: number, px = 18) {
@@ -835,6 +1187,7 @@ export class UI {
     const r = this.data.resources.find((x) => x.id === id);
     this.hooks.toggleOverlay(r?.overlay ?? `res/${id}`, on, 0.55);
     for (const l of [`res:${id}`, `nodes:${id}:f`, `nodes:${id}:s`]) this.hooks.toggleLayer(l, on);
+    this.secCount();
   }
 
   setLayer(id: string, on: boolean) {
@@ -844,27 +1197,55 @@ export class UI {
     if (box) box.checked = on;
     this.hooks.toggleLayer(id, on);
     const L = this.layer(id);
-    if (L?.people) { L.off = undefined; this.hooks.points(id); this.syncPts(id); }
+    if (L && (L.people || id === 'mine')) { L.off = undefined; this.hooks.points(id); this.syncPts(id); }
     if (on && L?.group === 'Containers' && !this.Q) void this.quests().catch(() => {});
+    this.secCount();
   }
 
-  private layer(id: string) { return this.data.layers.find((l) => l.id === id); }
+  private layer(id: string) { return id === 'mine' ? this.mine ?? undefined : this.data.layers.find((l) => l.id === id); }
 
   private expand(b: HTMLElement) {
-    const L = this.layer(b.dataset.more!), box = b.closest('.pgrp')?.querySelector<HTMLElement>('.pts');
-    if (!L || !box) return;
+    const id = b.dataset.more!, L = this.layer(id), box = b.closest('.pgrp')?.querySelector<HTMLElement>('.pts');
+    if ((!L && id !== 'ink') || !box) return;
     const open = b.getAttribute('aria-expanded') !== 'true';
-    if (open && !box.childElementCount) {
-      const bare = L.points.every((p) => (p.icon ?? L.icon) === L.icon), subs = L.points.map((p) => this.where(L, p));
-      box.classList.toggle('two', subs.some(Boolean));
-      box.innerHTML = L.points.map((p, i) => {
-        const nm = (p.name ?? SINGULAR[L.id] ?? L.name).replace(L.id === 'house' ? / representative$/i : /$^/, '');
-        return `<label class="row pt"><input type="checkbox" data-pt="${L.id}|${i}">${bare ? '<span class="ico"></span>' : this.icon(p.icon ?? L.icon, 16)}<span class="name">${esc(nb(nm))}</span><span class="sub">${esc(nb(subs[i]))}</span><button class="loc" data-hit="${L.id}|${i}" title="Show on the map" aria-label="Show ${esc(nm)} on the map">${LOC}</button></label>`;
-      }).join('');
-      this.syncPts(L.id);
-    }
     b.setAttribute('aria-expanded', String(open));
     box.hidden = !open;
+    if (open && !box.childElementCount) { if (L) this.fillPts(L, box); else this.inkList(box); }
+  }
+
+  private fillPts(L: Layer, box: HTMLElement) {
+    const bare = L.points.every((p) => (p.icon ?? L.icon) === L.icon), subs = L.points.map((p) => (L.id === 'mine' ? this.ref(p.x, p.y) : this.where(L, p)));
+    box.classList.toggle('two', subs.some(Boolean));
+    box.innerHTML = L.points.map((p, i) => {
+      const nm = (p.name ?? SINGULAR[L.id] ?? L.name).replace(L.id === 'house' ? / representative$/i : /$^/, '');
+      return `<label class="row pt"><input type="checkbox" data-pt="${L.id}|${i}">${bare ? '<span class="ico"></span>' : this.icon(p.icon ?? L.icon, 16)}<span class="name">${esc(nb(nm))}</span><span class="sub">${esc(nb(subs[i]))}</span><button class="loc" data-hit="${L.id}|${i}" title="Show on the map" aria-label="Show ${esc(nm)} on the map">${LOC}</button></label>`;
+    }).join('');
+    this.syncPts(L.id);
+  }
+
+  private inkList(box: HTMLElement) {
+    const w = this.data.world ?? 'hagga', on = !!this.root.querySelector<HTMLInputElement>('input[data-layer="ink"]')?.checked;
+    const G = [...groups(this.inkItems)].sort((a, b) => +!a[0] - +!b[0]);
+    box.classList.add('two');
+    const rows = G.map(([g, e]): [string, string] => {
+      const nm = g || 'New drawing';
+      return [g, `<label class="row pt"><input type="checkbox" data-gon="${esc(g)}"${on && !this.inkHid.has(g) ? ' checked' : ''}>${squig(e.c)}<span class="name">${esc(nm)}</span><span class="sub">${esc(g ? tally(e) : `Not saved · ${tally(e)}`)}</span><button class="loc" data-group="${w}|${esc(g)}" title="Show on the map" aria-label="Show ${esc(nm)} on the map">${LOC}</button></label>`];
+    });
+    const have = new Map<string, Element>();
+    for (const el of [...box.children]) { const k = el.querySelector<HTMLInputElement>('input[data-gon]')?.dataset.gon; if (k !== undefined) have.set(k, el); }
+    rows.forEach(([g, h], i) => {
+      let el = have.get(g);
+      if (!el || this.inkRows.get(g) !== h) {
+        const t = document.createElement('template');
+        t.innerHTML = h;
+        const n = t.content.firstElementChild!;
+        if (el) el.replaceWith(n);
+        el = n;
+      }
+      if (box.children[i] !== el) box.insertBefore(el, box.children[i] ?? null);
+    });
+    while (box.children.length > rows.length) box.lastElementChild!.remove();
+    this.inkRows = new Map(rows);
   }
 
   private setPoint(id: string, i: number, on: boolean) {
@@ -885,7 +1266,7 @@ export class UI {
 
   showPoint(id: string, i: number) {
     const L = this.layer(id);
-    if (!L?.people) { this.setLayer(id, true); return; }
+    if (!L?.people && id !== 'mine') { this.setLayer(id, true); return; }
     this.setPoint(id, i, true);
   }
 
@@ -948,6 +1329,9 @@ export class UI {
     else if (d.layout) this.hooks.world('dd', +d.layout);
     else if (d.item) this.showItem(+d.item);
     else if (d.npc) this.hooks.npc(+d.npc);
+    else if (d.mark) { const [w, i] = d.mark.split('|'); this.hooks.mark(w, +i); }
+    else if (d.group !== undefined) { const k = d.group.indexOf('|'); this.hooks.group(d.group.slice(0, k), d.group.slice(k + 1)); }
+    else if (d.note) { const [w, i] = d.note.split('|'); this.hooks.note(w, +i); }
     else if (d.goto) { const [w, layer, sub, region] = d.goto.split('|'); this.hooks.goto(w as WorldName, layer, sub, region || undefined); }
     else if (d.quest) {
       const [qi, si] = d.quest.split('|').map(Number);
@@ -1022,7 +1406,7 @@ export class UI {
     }));
   }
 
-  dispose() { this.offProgress(); }
+  dispose() { this.offProgress(); this.ac.abort(); }
 
   private progressChanged() {
     const s = this.qShown;
@@ -1271,6 +1655,18 @@ export class UI {
       r.spots.slice(0, 6).forEach((sp, i) => add(k, 3.5, `data-hit="res:${r.id}|${i}"`, this.icon(r.icon), sp.near ? `Near ${sp.near}` : gridRef(sp.x, sp.y), sp.n ? `About ${Math.max(1, Math.round(sp.n))} nodes` : sp.region ?? gridRef(sp.x, sp.y)));
     }
     this.mine?.points.forEach((p, i) => add(best([p.name ?? '']), 0.5, `data-hit="mine|${i}"`, this.icon(this.mine!.icon), p.name ?? '', this.ref(p.x, p.y)));
+    const mk = this.icon(this.mine?.icon ?? this.data.icons.mark ?? this.data.icons.pin);
+    for (const [w, ms] of Object.entries(allMarks())) {
+      if (w === (this.data.world ?? 'hagga')) continue;
+      const geo = w === 'hagga' ? HAGGA : w === 'polar' ? POLAR : w === 'dd' ? DEEP : null;
+      ms.forEach((m, i) => add(best([m.name]), 0.6, `data-mark="${w}|${i}"`, mk, m.name, [WORLD_NAME[w] ?? w, geo ? gridRef(m.x, m.y, geo) : ''].filter(Boolean).join(' · ')));
+    }
+    const inkW = this.data.world ?? 'hagga';
+    for (const [w, its] of Object.entries({ ...allInk(), [inkW]: this.inkItems })) {
+      const away = w !== inkW, where = WORLD_NAME[w] ?? w;
+      for (const [g, e] of groups(its)) if (g) add(best([g], 'drawing'), 0.55, `data-group="${w}|${esc(g)}"`, squig(e.c), g, `Drawing · ${away ? where : tally(e)}`);
+      its.forEach((it, i) => { if (isNote(it)) add(best([it.t], `${it.g ?? ''} note`), 0.65, `data-note="${w}|${i}"`, noteIco(it.c), it.t, [it.g || 'Note', away ? where : this.ref(it.p[0], it.p[1])].join(' · ')); });
+    }
     for (const [id, name] of Object.entries(ZONES[zoneKey(this.data.world)] ?? {})) {
       if (id.startsWith('haz:') && !this.data.hazards) continue;
       add(best([name], KEYWORDS[id] ?? ''), 7, `data-zone="${id}"`, swatch(id), name, id.startsWith('haz:') ? 'Hazard' : 'Zone');
@@ -1329,8 +1725,9 @@ export class UI {
     const seen = new Set<string>(), out: string[] = [];
     for (const h of hits) if (!seen.has(h.key)) { seen.add(h.key); out.push(h.html); }
     const MAX = 40;
-    this.results.innerHTML = (none ? `<div class="rmore">${esc(none)}</div>` : '') + out.slice(0, MAX).join('') + (out.length > MAX ? `<div class="rmore">${fmt(out.length - MAX)} more</div>` : '');
-    this.results.scrollTop = 0;
+    const html = (none ? `<div class="rmore">${esc(none)}</div>` : '') + out.slice(0, MAX).join('') + (out.length > MAX ? `<div class="rmore">${fmt(out.length - MAX)} more</div>` : '');
+    if (html !== this.resHtml || !this.results.firstChild) { this.results.innerHTML = html; this.results.scrollTop = 0; }
+    this.resHtml = html;
   }
 
   private resOf(L: Layer) {
@@ -1355,7 +1752,7 @@ export class UI {
     const res = this.resOf(L), om = this.data.world === 'om';
     const [title, meta0] = this.label(L, p), ref = this.ref(p.x, p.y);
     const meta = isGridded(this.data.world) ? meta0.split(' · ').filter((x) => x !== ref).join(' · ') : meta0;
-    const lines = om ? [] : this.coords(p.x, p.y, p.z, p.g);
+    const lines = om ? [] : this.coords(p.x, p.y, p.z, p.g, L.id === 'mine');
     const region = this.data.world === 'dd' ? 'DeepDesert1' : this.data.world === 'polar' ? 'PolarCap' : 'Survival1';
     const rname = (r?: string) => (r === 'DeepDesert1' ? 'Deep Desert' : r === 'PolarCap' ? 'Polar Cap' : 'Hagga Basin');
     const wkey = (r?: string) => (r === 'DeepDesert1' ? 'dd' : r === 'PolarCap' ? 'polar' : 'hagga');
@@ -1408,7 +1805,7 @@ export class UI {
     const i = L.id === 'mine' ? L.points.indexOf(p) : -2;
     const box = L.group === 'Containers';
     if (box && this.Q) lines.push(...this.usedBy(p));
-    this.open(this.icon(p.icon ?? L.icon, 22), title, meta, lines, lead, i >= 0 ? this.actions(i, p.name ?? '') : '');
+    this.open(this.icon(p.icon ?? L.icon, 22), title, meta, lines, lead, i >= 0 ? this.actions(i, p.name ?? '', p.x, p.y, p.z, !!p.free) : '');
     if (box && !this.Q) {
       const k = this.opened;
       void this.quests().then(() => { const more = this.usedBy(p); if (k === this.opened && more.length) this.card.querySelector('dl')?.insertAdjacentHTML('beforeend', more.join('')); }, () => {});
@@ -1435,11 +1832,11 @@ export class UI {
     this.open(swatch(id), name, `${id.startsWith('haz:') ? 'Hazard' : 'Zone'} · ${WORLD_NAME[zoneKey(this.data.world)]}`, (ZONE_NOTES[id] ?? []).map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`));
   }
 
-  showPin(x: number, y: number, h: number, g = h) {
-    const lines = this.coords(x, y, h, g), m = hazardAt(this.data.hazards, x, y);
+  showPin(x: number, y: number, h: number, g = h, free = false) {
+    const om = this.data.world === 'om', lines = this.coords(x, y, h, g, !om), m = hazardAt(this.data.hazards, x, y);
     if (m & 1) lines.push(`<dt>Hazard</dt><dd>Quicksand · ${QUICK}</dd>`);
     if (m & 2) lines.push(`<dt>Hazard</dt><dd>Drumsand · ${DRUM}</dd>`);
-    this.open(this.icon(this.data.icons.pin, 22), this.ref(x, y), 'Pinned spot', lines, '', this.data.world === 'om' ? '' : this.actions(-1, ''));
+    this.open(this.icon(this.data.icons.pin, 22), this.ref(x, y), 'Pinned spot', lines, '', om ? '' : this.actions(-1, '', x, y, h, free));
   }
 
   tip(t: { L: Layer; p: Point; x: number; y: number; r: number } | null) {
@@ -1461,9 +1858,14 @@ export class UI {
     return isGridded(w) ? gridRef(x, y) : `E ${Math.round(x)} m · S ${Math.round(y)} m`;
   }
 
-  private coords(x: number, y: number, z: number, g: number) {
+  private coords(x: number, y: number, z: number, g: number, edit = false) {
     const gridded = isGridded(this.data.world);
-    const lines = [...(gridded ? [`<dt>Grid</dt><dd>${gridRef(x, y)}</dd>`] : []), `<dt>Position</dt><dd>E ${Math.round(x)} m · S ${Math.round(y)} m</dd>`];
+    const lines = gridded ? [`<dt>Grid</dt><dd>${gridRef(x, y)}</dd>`] : [];
+    if (edit) {
+      if (Math.abs(z - g) > 3) lines.push(`<dt>Ground</dt><dd>${Math.round(g)} m</dd>`);
+      return lines;
+    }
+    lines.push(`<dt>Position</dt><dd>E ${Math.round(x)} m · S ${Math.round(y)} m</dd>`);
     lines.push(`<dt>Elevation</dt><dd>${Math.round(z)} m${Math.abs(z - g) > 3 ? ` · ground ${Math.round(g)} m` : ''}</dd>`);
     return lines;
   }

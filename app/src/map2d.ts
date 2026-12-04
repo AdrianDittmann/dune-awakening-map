@@ -61,6 +61,7 @@ export class Map2D {
   overlays = new Map<string, number>();
   selected: Pick | null = null;
   pin: { x: number; y: number } | null = null;
+  ink: ((view: number[]) => void) | null = null;
   grid = true;
   roofs = true;
   haz: HazOn = { q: true, d: true };
@@ -222,9 +223,9 @@ export class Map2D {
 
   get variant(): '' | 'c' { return this.cutSrc && !this.roofs ? 'c' : ''; }
 
-  patches3d(ids: number[]): ([WebGLTexture, number] | undefined)[] {
+  patches3d(ids: number[], whole: Set<number>): ([WebGLTexture, number] | undefined)[] {
     this.tick++;
-    const kind = this.roofs ? 'roofs' : 'cut', out = ids.map((i) => this.patch(i, kind));
+    const kind = this.roofs ? 'roofs' : 'cut', out = ids.map((i) => this.patch(i, whole.has(i) ? 'roofs' : kind));
     this.evictPatches();
     return out;
   }
@@ -432,6 +433,8 @@ export class Map2D {
       gl.drawArrays(gl.LINES, 0, this.lineCount);
     }
     if (this.lines && this.layers.has('exit')) this.lines.draw2d(view, this.w, this.h, this.dpr);
+    if (this.ink && this.layers.has('ink')) this.ink(view);
+    gl.enable(gl.BLEND);
     const k = this.iconScale(), d = this.dpr, m = this.markers;
     if (m.begin2d(view)) {
       for (const L of this.order) if (this.layers.has(L.id) && !L.hidden) m.layer(L.id, L.size * k * d);
@@ -439,7 +442,7 @@ export class Map2D {
       if (this.selected) {
         const L = this.all.find((l) => l.id === this.selected!.layer);
         const p = L?.points[this.selected.index];
-        if (L && p) m.single(p.x, p.y, p.z, p.icon ?? L.icon, Math.max(30, L.size * 1.45) * k * d);
+        if (L && p && this.layers.has(L.id) && !L.off?.has(this.selected.index)) m.single(p.x, p.y, p.z, p.icon ?? L.icon, Math.max(30, L.size * 1.45) * k * d);
       }
       m.end();
     }

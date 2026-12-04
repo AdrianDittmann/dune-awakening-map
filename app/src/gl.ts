@@ -1,12 +1,11 @@
 import { blob, fromB64, shared } from './data';
 
-export const PEEK_GLSL = `
-uniform vec4 u_peek;
-bool peeked(vec3 w) {
-  if (u_peek.w <= 0.0 || w.y < u_peek.y + 0.25) return false;
-  vec3 d = u_peek.xyz - u_eye, q = w - u_eye;
-  float L = length(d), s = dot(q, d) / L;
-  return s > 0.0 && s < L - 0.6 && length(q - d * (s / L)) < u_peek.w * s / L;
+export const PICK_GLSL = `
+uniform float u_pick;
+vec4 packd(highp float d) {
+  highp uint u = floatBitsToUint(d);
+  highp uvec4 b = uvec4(u, u >> 8u, u >> 16u, u >> 24u) & 0xFFu;
+  return vec4(b) / 255.0;
 }`;
 
 const programs = new WeakMap<WebGL2RenderingContext, Map<string, WebGLProgram>>();

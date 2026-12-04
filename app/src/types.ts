@@ -3,6 +3,7 @@ export interface Point {
   y: number;
   z: number;
   g: number;
+  free?: boolean;
   name?: string;
   region?: string;
   faction?: string;

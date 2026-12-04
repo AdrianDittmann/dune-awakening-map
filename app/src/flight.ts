@@ -1,10 +1,11 @@
-import type { View3D } from './view3d';
+import type { View3D, Cam } from './view3d';
 import { MAP_M, type Terrain } from './coords';
 import { held, codes, norm, HELD } from './keys';
 
 const LOCK = ['KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyC', 'KeyF', 'KeyR', 'KeyT', 'KeyN', 'KeyQ', 'KeyE', 'Space'];
 const SENS = (2 * Math.PI) / 8000;
 const PITCH = [-Math.PI / 2, Math.PI / 2];
+const SPEED = [0.5, 2500];
 
 interface KeyboardLock { lock?: (codes?: string[]) => Promise<void>; unlock?: () => void }
 type Lockable = HTMLCanvasElement & { requestPointerLock(o?: { unadjustedMovement?: boolean }): Promise<void> | void };
@@ -12,24 +13,29 @@ type Lockable = HTMLCanvasElement & { requestPointerLock(o?: { unadjustedMovemen
 export class Flight {
   on = false;
   locked = false;
+  speed = 50;
   private keys = new Set<string>();
   private vel = [0, 0, 0];
   private t = 0;
   private full = false;
   private looked = false;
+  private left: { cam: Cam; speed: number } | null = null;
   private guard = (e: BeforeUnloadEvent) => { e.preventDefault(); };
 
-  constructor(private v3: View3D, private terrain: Terrain, private canvas: HTMLCanvasElement, private changed: (on: boolean) => void) {}
+  constructor(private v3: View3D, private terrain: Terrain, private canvas: HTMLCanvasElement, private changed: (on: boolean) => void, private sped: (speed: number) => void) {}
 
   private kb() { return (navigator as Navigator & { keyboard?: KeyboardLock }).keyboard; }
 
   enter() {
     if (this.on) return;
-    const v = this.v3;
+    const v = this.v3, c = v.cam(), L = this.left;
     v.stop();
     v.h0 = v.h;
     v.eyeAt = v.flightEye();
     v.pitch = Math.min(Math.max(v.pitch, PITCH[0]), PITCH[1]);
+    const e = v.eyeAt, same = !!L && [0, 1, 2, 4, 5].every((i) => L.cam[i] === c[i] || (Number.isNaN(L.cam[i]) && Number.isNaN(c[i])));
+    this.speed = L && same ? L.speed : this.clamp(Math.max(e[1] - this.ground(e[0], e[2]), 0) * 0.9 + 12);
+    v.flySpeed = this.speed;
     this.on = true;
     this.vel = [0, 0, 0];
     this.t = 0;
@@ -64,8 +70,9 @@ export class Flight {
     if (!this.on) return;
     this.on = false;
     this.keys.clear();
-    this.v3.land();
+    this.v3.land(Math.min(Math.max(this.speed * 2, 10), 3000));
     if (!this.full) this.v3.h0 = 0;
+    this.left = { cam: this.v3.cam(), speed: this.speed };
     window.removeEventListener('beforeunload', this.guard);
     if (document.pointerLockElement === this.canvas) document.exitPointerLock();
     this.kb()?.unlock?.();
@@ -98,6 +105,19 @@ export class Flight {
     this.looked = true;
   }
 
+  zoom(f: number) { if (this.on) this.setSpeed(this.speed * f); }
+
+  private clamp(s: number) { return Math.min(Math.max(s, SPEED[0]), SPEED[1]); }
+
+  private setSpeed(s: number) {
+    const c = this.clamp(s);
+    if (c === this.speed) return;
+    this.speed = c;
+    this.v3.flySpeed = c;
+    this.looked = true;
+    this.sped(c);
+  }
+
   private ground(x: number, y: number) { return this.terrain.at(Math.min(Math.max(x, 0), MAP_M), Math.min(Math.max(y, 0), MAP_M)); }
 
   step(now: number): boolean {
@@ -105,20 +125,20 @@ export class Flight {
     const dt = this.t ? Math.min((now - this.t) / 1000, 0.05) : 0;
     this.t = now;
     const v = this.v3, e = v.eyeAt!, k = this.keys;
-    const turn = +held('rotl', k) - +held('rotr', k);
+    const turn = +held('rotl', k) - +held('rotr', k), z = +held('zin', k) - +held('zout', k);
     if (turn) { v.yaw += turn * 1.6 * dt; this.looked = true; }
+    if (z && dt) this.setSpeed(this.speed * Math.exp(-z * 1.4 * dt));
     const cy = Math.cos(v.yaw), sy = Math.sin(v.yaw), cp = Math.cos(v.pitch), sp = Math.sin(v.pitch);
-    const f = +held('fwd', k) - +held('back', k), r = +held('right', k) - +held('left', k);
-    const u = +held('up', k) - +held('down', k);
-    const dir = [-cp * sy * f + cy * r, -sp * f + u, -cp * cy * f - sy * r], n = Math.hypot(dir[0], dir[1], dir[2]);
-    const g = this.ground(e[0], e[2]), agl = Math.max(e[1] - g, 0);
-    const speed = Math.min(agl * 0.9 + 12, 2500) * (held('fast', k) ? 4 : 1), a = 1 - Math.exp(-dt / 0.12);
-    for (let i = 0; i < 3; i++) this.vel[i] += ((n ? (dir[i] / n) * speed : 0) - this.vel[i]) * a;
-    const moving = Math.hypot(this.vel[0], this.vel[1], this.vel[2]) > 0.05;
+    const f = +held('fwd', k) - +held('back', k), r = +held('right', k) - +held('left', k), u = +held('up', k) - +held('down', k);
+    const s = this.speed * (held('fast', k) ? 4 : 1), a = 1 - Math.exp(-dt / 0.12);
+    const m = [-cp * sy * f + cy * r, -sp * f, -cp * cy * f - sy * r], n = Math.hypot(m[0], m[1], m[2]);
+    const want = [0, 1, 2].map((i) => (n ? (m[i] / n) * s : 0) + (i === 1 ? u * s : 0));
+    for (let i = 0; i < 3; i++) this.vel[i] += (want[i] - this.vel[i]) * a;
+    const moving = Math.hypot(this.vel[0], this.vel[1], this.vel[2]) > this.speed * 0.002;
     if (moving) {
       e[0] = Math.min(Math.max(e[0] + this.vel[0] * dt, -0.25 * MAP_M), 1.25 * MAP_M);
       e[2] = Math.min(Math.max(e[2] + this.vel[2] * dt, -0.25 * MAP_M), 1.25 * MAP_M);
-      e[1] = Math.min(Math.max(e[1] + this.vel[1] * dt, this.ground(e[0], e[2]) + 1.5), g + MAP_M * 1.5);
+      e[1] = Math.min(Math.max(e[1] + this.vel[1] * dt, -MAP_M), this.ground(e[0], e[2]) + MAP_M * 1.5);
     } else this.vel = [0, 0, 0];
     const out = moving || this.looked;
     this.looked = false;

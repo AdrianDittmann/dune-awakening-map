@@ -1,17 +1,17 @@
-export type Act = 'fly' | 'fwd' | 'back' | 'left' | 'right' | 'up' | 'down' | 'fast' | 'rotl' | 'rotr' | 'zin' | 'zout' | 'mode' | 'reset' | 'grid' | 'search';
+export type Act = 'fly' | 'fwd' | 'back' | 'left' | 'right' | 'up' | 'down' | 'fast' | 'rotl' | 'rotr' | 'zin' | 'zout' | 'mode' | 'reset' | 'grid' | 'draw' | 'search';
 
 export const ACTS: [Act, string][] = [
   ['fwd', 'Forward'], ['back', 'Back'], ['left', 'Left'], ['right', 'Right'],
   ['up', 'Up in flight'], ['down', 'Down in flight'], ['fast', 'Faster'],
   ['rotl', 'Turn left'], ['rotr', 'Turn right'], ['zin', 'Zoom in'], ['zout', 'Zoom out'],
-  ['mode', '2D or 3D'], ['fly', 'Flight mode'], ['reset', 'Reset view'], ['grid', 'Grid'], ['search', 'Search'],
+  ['mode', '2D or 3D'], ['fly', 'Flight mode'], ['reset', 'Reset view'], ['grid', 'Grid'], ['draw', 'Draw'], ['search', 'Search'],
 ];
 
 const DEFAULTS: Record<Act, string[]> = {
   fwd: ['KeyW', 'ArrowUp'], back: ['KeyS', 'ArrowDown'], left: ['KeyA', 'ArrowLeft'], right: ['KeyD', 'ArrowRight'],
   up: ['Space', ''], down: ['Control', 'KeyC'], fast: ['Shift', ''],
   rotl: ['KeyQ', ''], rotr: ['KeyE', ''], zin: ['Equal', 'NumpadAdd'], zout: ['Minus', 'NumpadSubtract'],
-  mode: ['KeyV', ''], fly: ['Ctrl+KeyF', ''], reset: ['KeyR', ''], grid: ['KeyG', ''], search: ['Slash', ''],
+  mode: ['KeyV', ''], fly: ['Ctrl+KeyF', ''], reset: ['KeyR', ''], grid: ['KeyG', ''], draw: ['KeyP', ''], search: ['Slash', ''],
 };
 
 const KEY = 'dune-map-keys';
